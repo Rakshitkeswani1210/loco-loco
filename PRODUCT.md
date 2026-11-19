@@ -38,6 +38,7 @@ It records how each server was started (folder + command), so Restart works even
 - Shows dev servers only by default; "Show app and macOS servers" in Settings includes the rest (on Windows, "Show app and Windows servers" in the ··· menu).
 - Stop is one click (graceful, then Force stop if needed).
 - Restart runs in the background; output goes to a log he can open from the app.
+- Safe by default (Mac): Restart only reruns a command that starts the server, never an agent's script that edits files or starts other apps. It starts 2 servers at a time, and stops a server it started that runs away (over 300 processes or 6 GB). Started servers count as their own launchd jobs, not as Loco Loco.
 - History is local only; stores folder, command and PATH, never other environment variables.
 - Menu bar only (no Dock icon), launch at login. On Windows: notification area only (no taskbar button), Start with Windows, and a right-click menu on the icon.
 - Can only see and stop processes owned by the current user.

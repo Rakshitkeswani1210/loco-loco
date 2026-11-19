@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import WebKit
 
 /// Takes a picture of the page a server opens, in an offscreen web view, for the preview card.
-/// Two at a time. A page can only read: a script refuses anything but GET and HEAD, so a snapshot never writes data.
+/// One at a time. A page can only read: a script refuses anything but GET and HEAD, so a snapshot never writes data.
 @MainActor
 final class Snapshotter: NSObject {
   struct Result {
@@ -36,7 +36,7 @@ final class Snapshotter: NSObject {
 
   private var waiting: [Job] = []
   private var running: [UUID: Capture] = [:]
-  private let limit = 2
+  private let limit = 1
 
   func isBusy(_ id: UUID) -> Bool { running[id] != nil || waiting.contains { $0.id == id } }
 

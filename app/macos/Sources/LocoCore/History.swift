@@ -18,8 +18,8 @@ public struct HistoryEntry: Codable, Sendable, Identifiable, Hashable {
   public var stoppedAt: Date?
   public var lastSeenAt: Date
   public var root: ProcRef?
-  /// The root and everything under it at the last scan. Finds the server again when its root exits
-  /// before the rest, like a `cd … && npm run dev` shell.
+  /// The root and the processes nearest it at the last scan, at most `History.procLimit`. Finds the server again when
+  /// its root exits before the rest, like a `cd … && npm run dev` shell. Only kept while it runs.
   public var procs: [ProcRef]?
   /// Why the last restart failed. Shown in red in place of the time.
   public var failure: String?
@@ -58,7 +58,7 @@ public struct HistoryEntry: Codable, Sendable, Identifiable, Hashable {
     startedAt = s.startedAt
     lastSeenAt = now
     root = s.root
-    procs = s.processes
+    procs = Array(s.processes.prefix(History.procLimit))
     envNeeds = s.envNeeds.isEmpty ? nil : s.envNeeds
   }
 }
@@ -69,6 +69,9 @@ extension Server {
 }
 
 public struct History: Sendable {
+  /// How many of a server's processes are saved. The ones nearest its root are enough to find it again.
+  public static let procLimit = 64
+
   public private(set) var entries: [HistoryEntry]
   /// How many days a stopped server is kept, from when it stopped. Running ones are always kept.
   public var days: Int
@@ -144,7 +147,7 @@ public struct History: Sendable {
       if e.ports != s.ports { e.ports = s.ports; changed = true }
       if e.path == nil, s.path != nil { e.path = s.path; changed = true }
       if !s.envNeeds.isEmpty, e.envNeeds != s.envNeeds { e.envNeeds = s.envNeeds; changed = true }
-      e.procs = s.processes
+      e.procs = Array(s.processes.prefix(History.procLimit))
       e.lastSeenAt = now
       entries[i] = e
       matched.insert(e.id)
@@ -247,7 +250,16 @@ public struct History: Sendable {
     guard let data = try? Data(contentsOf: url) else { return [] }
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .custom { try dateStyle.parse($0.singleValueContainer().decode(String.self)) }
-    return (try? decoder.decode(File.self, from: data))?.entries ?? []
+    return slim((try? decoder.decode(File.self, from: data))?.entries ?? [])
+  }
+
+  /// Drops process lists a stopped server no longer needs, and trims long ones saved before the limit.
+  static func slim(_ entries: [HistoryEntry]) -> [HistoryEntry] {
+    entries.map { e in
+      var e = e
+      e.procs = e.isRunning ? e.procs.map { Array($0.prefix(procLimit)) } : nil
+      return e
+    }
   }
 
   public func save(to url: URL = defaultURL) throws {
@@ -258,6 +270,6 @@ public struct History: Sendable {
       try c.encode(History.dateStyle.format(date))
     }
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    try encoder.encode(File(entries: entries)).write(to: url, options: .atomic)
+    try encoder.encode(File(entries: History.slim(entries))).write(to: url, options: .atomic)
   }
 }

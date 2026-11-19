@@ -69,11 +69,91 @@ public enum Naming {
     return (String(path[..<r.lowerBound]) as NSString).lastPathComponent
   }
 
-  /// A script is safe to run again when it is one line with no heredoc. Agents sometimes chain
-  /// file edits and checks before the server; those run once, so they fall back to the server's own command.
-  public static func isRerunnable(script: String) -> Bool {
-    let s = script.trimmingCharacters(in: .whitespacesAndNewlines)
-    return !s.isEmpty && !s.contains("\n") && !s.contains("<<")
+  /// A command is safe to run again when it is one line, with no heredoc, and starts one thing: besides `cd`,
+  /// exports and venv activation, a single command. Agents chain file edits, port checks and test harnesses around
+  /// a server (`sed -i … && lsof …; python3 shots.py`). Running that again redoes all of it, so the server's own
+  /// command is saved instead.
+  public static func isCleanCommand(_ command: String) -> Bool {
+    let s = command.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty, !s.contains("\n"), !s.contains("<<") else { return false }
+    let work = steps(s).filter { !isSetupStep($0) }
+    guard work.count == 1 else { return false }
+    return !sideEffectTools.contains(baseName(commandWord(work[0]) ?? ""))
+  }
+
+  /// Tools that change files or other processes, or only check something. Never the step that runs a server.
+  static let sideEffectTools: Set<String> = [
+    "sed", "rm", "mv", "cp", "git", "kill", "pkill", "killall", "lsof", "curl", "wget", "sleep", "echo", "printf",
+    "cat", "touch", "mkdir", "chmod", "open", "osascript", "grep", "ps",
+  ]
+
+  /// The parts of a one-line script, split on `&&`, `||`, `;`, `|` and `&` outside quotes.
+  static func steps(_ script: String) -> [String] {
+    var out: [String] = []
+    var cur = ""
+    var quote: Character?
+    var escaped = false
+    var chars = Array(script)[...]
+    func push() {
+      let t = cur.trimmingCharacters(in: .whitespaces)
+      if !t.isEmpty { out.append(t) }
+      cur = ""
+    }
+    while let c = chars.popFirst() {
+      if escaped { cur.append(c); escaped = false; continue }
+      if c == "\\" && quote != "'" { cur.append(c); escaped = true; continue }
+      if let q = quote {
+        cur.append(c)
+        if c == q { quote = nil }
+        continue
+      }
+      switch c {
+      case "'", "\"": quote = c; cur.append(c)
+      case ";": push()
+      case "&", "|":
+        // `2>&1` and `&>` are redirections, not separators.
+        if c == "&", cur.last == ">" || chars.first == ">" { cur.append(c); continue }
+        if chars.first == c { chars.removeFirst() }
+        push()
+      default: cur.append(c)
+      }
+    }
+    push()
+    return out
+  }
+
+  /// `cd`, `export`, `source .venv/bin/activate` and the like: they set up the step that runs the server.
+  static func isSetupStep(_ step: String) -> Bool {
+    let words = step.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+    guard let first = words.first else { return true }
+    if ["cd", "pushd", "export", "source", ".", "set", "unset", "nvm", "ulimit", "true", "umask", "conda", "pyenv"].contains(first) { return true }
+    // Only assignments: `PORT=3000`.
+    return words.allSatisfy(isAssignment)
+  }
+
+  /// The program a step runs, past assignments and `exec`, `env`, `nohup`, `command`.
+  static func commandWord(_ step: String) -> String? {
+    var words = step.split(separator: " ", omittingEmptySubsequences: true).map(String.init)[...]
+    while let w = words.first, isAssignment(w) || ["exec", "env", "nohup", "command", "time"].contains(w) { words.removeFirst() }
+    return words.first.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+  }
+
+  private static func isAssignment(_ word: String) -> Bool {
+    guard let eq = word.firstIndex(of: "="), eq != word.startIndex else { return false }
+    return word[..<eq].allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+  }
+
+  /// What starts a folder's dev server from its package.json: `pnpm dev`, `yarn dev`, `bun run dev` or `npm run dev`,
+  /// else the same with `start`. Nil when there is neither.
+  public static func suggestedCommand(dir: String, read: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {
+    guard let data = read(dir + "/package.json"),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let scripts = json["scripts"] as? [String: Any] else { return nil }
+    guard let script = ["dev", "start"].first(where: { scripts[$0] != nil }) else { return nil }
+    if read(dir + "/pnpm-lock.yaml") != nil { return "pnpm \(script)" }
+    if read(dir + "/yarn.lock") != nil { return "yarn \(script)" }
+    if read(dir + "/bun.lockb") != nil || read(dir + "/bun.lock") != nil { return "bun run \(script)" }
+    return script == "start" ? "npm start" : "npm run dev"
   }
 
   /// The name in `uv run [options] <name>`. Nil for `uv run python …`, which says nothing about the project.

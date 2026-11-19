@@ -136,19 +136,31 @@ public enum Scanner {
       // The command that brings it back: the launching shell's one-line script, else the top process's own argv.
       var command = "", commandDir = Proc.cwd(root) ?? listenerCwd
       let rootArgs = args(root)
-      if let script = Naming.shellScript(rootArgs.argv), Naming.isRerunnable(script: script) {
+      if let script = Naming.shellScript(rootArgs.argv), Naming.isCleanCommand(script) {
         command = script.trimmingCharacters(in: .whitespacesAndNewlines)
       } else {
-        let top = g.chain.reversed().first { Naming.shellScript(args($0).argv) == nil } ?? g.listener
+        // The top process that isn't a shell script. For a dev server, it must also run inside the project, which
+        // skips a harness that starts servers from elsewhere (`cd /tmp && python3 shots.py`).
+        let scope = isDev ? (Naming.projectRoot(dir: projectDir, home: home) ?? projectDir) : nil
+        func inScope(_ pid: pid_t) -> Bool {
+          guard let scope else { return true }
+          guard let cwd = Proc.cwd(pid) else { return false }
+          return cwd == scope || cwd.hasPrefix(scope.hasSuffix("/") ? scope : scope + "/")
+        }
+        let top = g.chain.reversed().first { Naming.shellScript(args($0).argv) == nil && inScope($0) } ?? g.listener
         command = Naming.commandLine(args(top).argv)
         commandDir = Proc.cwd(top) ?? commandDir
       }
       let path = rootArgs.env["PATH"] ?? args(g.listener).env["PATH"]
 
       // The root and all its descendants.
+      // Nearest first, so the start of the list holds the root and its children.
       var procs: [ProcRef] = []
       var queue = [root]
-      while let p = queue.popLast() {
+      var next = 0
+      while next < queue.count {
+        let p = queue[next]
+        next += 1
         guard p != myPID, let info = table[p] else { continue }
         procs.append(ProcRef(pid: p, startMicros: info.startMicros))
         queue.append(contentsOf: children[p] ?? [])
@@ -170,20 +182,30 @@ public enum Scanner {
     return servers.sorted { ($0.port, $0.root.pid) < ($1.port, $1.root.pid) }
   }
 
-  /// The root and everything under it now, including children started since the last scan.
+  /// The root and everything under it now, including children started since the last scan, and anything left in
+  /// a process group one of them leads: a child that detached keeps its group even after its parent exits.
   public static func tree(of root: ProcRef) -> [ProcRef] {
     guard Proc.isAlive(root.pid, startMicros: root.startMicros) else { return [] }
-    let me = getuid(), myPID = getpid()
+    let me = getuid(), myPID = getpid(), myGroup = getpgrp()
     var children: [pid_t: [ProcInfo]] = [:]
+    var groups: [pid_t: [ProcInfo]] = [:]
     for pid in Proc.allPIDs() {
-      if let info = Proc.info(pid), info.uid == me { children[info.ppid, default: []].append(info) }
+      guard let info = Proc.info(pid), info.uid == me else { continue }
+      children[info.ppid, default: []].append(info)
+      groups[info.pgid, default: []].append(info)
     }
     var out = [root]
+    var seen: Set<pid_t> = [root.pid]
     var queue = [root.pid]
     while let p = queue.popLast() {
-      for c in children[p] ?? [] where c.pid != myPID {
+      for c in children[p] ?? [] where c.pid != myPID && seen.insert(c.pid).inserted {
         out.append(ProcRef(pid: c.pid, startMicros: c.startMicros))
         queue.append(c.pid)
+      }
+    }
+    for leader in Array(seen) where leader > 1 && leader != myGroup {
+      for m in groups[leader] ?? [] where m.pid != myPID && seen.insert(m.pid).inserted {
+        out.append(ProcRef(pid: m.pid, startMicros: m.startMicros))
       }
     }
     return out

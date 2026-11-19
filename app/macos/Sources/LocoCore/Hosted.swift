@@ -105,6 +105,35 @@ public enum Hosted {
     return out
   }
 
+  /// The same as `find`, from Spotlight's index: every `rayfin/rayfin.yml` under `root`, outside skipped folders.
+  /// Nil when Spotlight can't answer, so the caller walks instead.
+  public static func spotlight(under root: String) -> [HostedLink]? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+    p.arguments = ["-onlyin", root, "kMDItemFSName == \"rayfin.yml\""]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return nil }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return nil }
+    return projects(fromSpotlight: String(decoding: data, as: UTF8.self)).flatMap(read(folder:))
+  }
+
+  /// Project folders from mdfind's lines: the folder that holds `rayfin/rayfin.yml`, skipping build and package folders.
+  static func projects(fromSpotlight output: String) -> [String] {
+    var out: [String] = []
+    for line in output.split(separator: "\n") {
+      let parts = line.split(separator: "/").map(String.init)
+      guard parts.count >= 3, parts[parts.count - 1] == "rayfin.yml", parts[parts.count - 2] == "rayfin",
+            !parts.dropLast(2).contains(where: { skipped.contains($0) || $0.hasSuffix(".app") }) else { continue }
+      let folder = "/" + parts.dropLast(2).joined(separator: "/")
+      if !out.contains(folder) { out.append(folder) }
+    }
+    return out
+  }
+
   /// Adds what was found to the saved list. One link per URL, the newest deploy wins. Saved links that weren't found stay,
   /// so a link outlives its folder. A new deploy brings back a hidden link.
   public static func merge(saved: [HostedLink], found: [HostedLink]) -> [HostedLink] {

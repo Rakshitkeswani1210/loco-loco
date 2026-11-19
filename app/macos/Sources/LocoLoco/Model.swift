@@ -282,6 +282,12 @@ final class Model {
   private(set) var forced: Set<UUID> = []
   /// Restarts waiting on the servers they need, needs first.
   private(set) var chains: [Chain] = []
+  /// Servers waiting for a turn to start: at most `startLimit` start at once.
+  private(set) var startQueue: [UUID] = []
+  static let startLimit = 2
+  /// A server Loco Loco started is stopped past this many processes or this much memory.
+  static let brakeProcesses = 300
+  static let brakeBytes: UInt64 = 6 << 30
   /// Hosted demos, hidden ones included.
   private(set) var hostedLinks: [HostedLink] = []
   /// The link just copied, or project header, which shows a check for a moment.
@@ -310,7 +316,9 @@ final class Model {
     didSet { if highlight != oldValue { updatePreview() } }
   }
   /// The row whose preview card shows beside the panel.
-  var preview: String?
+  var preview: String? {
+    didSet { if preview != oldValue, preview != nil { queueSnapshots() } }
+  }
   /// The button under the pointer: `btn:<row>:<action>` or `menu`.
   var hot: String?
   /// The row whose context menu is open. It stays highlighted and hides its buttons.
@@ -351,7 +359,19 @@ final class Model {
   /// Entries whose saved command was checked for a served folder this session.
   @ObservationIgnored private var namesChecked: Set<UUID> = []
   @ObservationIgnored private var spawned: [pid_t: UUID] = [:]
-  @ObservationIgnored private let watcher = ChildWatcher()
+  @ObservationIgnored private let watcher = ExitWatcher()
+  /// Servers this session started, and when. The brake watches only these.
+  @ObservationIgnored private var startedHere: [UUID: Date] = [:]
+  /// Servers the brake is stopping, with the reason their row shows after.
+  @ObservationIgnored private var braked: [UUID: String] = [:]
+  /// Saved commands that do more than start the server, cleared to run once (see `Naming.isCleanCommand`).
+  @ObservationIgnored private var approvedScripts: Set<UUID> = []
+  /// Asks before running a saved command that does more than start the server. Set by the controller.
+  @ObservationIgnored var askAboutScript: ((UUID) -> Void)?
+  /// When macOS last said memory was low. Snapshots wait a while after.
+  @ObservationIgnored private var memoryPressureAt = Date.distantPast
+  @ObservationIgnored private var pressureSource: DispatchSourceMemoryPressure?
+  @ObservationIgnored private var saveTimer: Timer?
   @ObservationIgnored private var scanning = false
   @ObservationIgnored private var rescan = false
   @ObservationIgnored private var firstScan = true
@@ -439,6 +459,15 @@ final class Model {
           id: id.uuidString, group: .running, port: e.port, ports: e.ports, name: e.name, folder: e.projectDir,
           project: tag(e.projectRoot), time: c.since - Double(i) / 1000, failure: nil, state: .queued, entryID: id, server: nil, logPath: e.logPath))
       }
+    }
+    // Waiting for a turn to start.
+    let queueTime = Date()
+    for (i, id) in startQueue.enumerated() where !shown.contains(id) {
+      guard let e = history[id], only?.contains(e.port) ?? true else { continue }
+      shown.insert(id)
+      out.running.append(Row(
+        id: id.uuidString, group: .running, port: e.port, ports: e.ports, name: e.name, folder: e.projectDir,
+        project: tag(e.projectRoot), time: queueTime - Double(i + 1) / 1000, failure: nil, state: .queued, entryID: id, server: nil, logPath: e.logPath))
     }
     out.running.sort { ($1.time, $0.port, $0.id) < ($0.time, $1.port, $1.id) }
     let words = searching ? Search.words(query) : []
@@ -697,15 +726,22 @@ final class Model {
 
   private func saveLinks() { try? Hosted.save(hostedLinks, to: linksURL) }
 
-  /// Walks Documents for deploy files, off the main thread.
+  /// Finds deploy files in Documents, off the main thread. Spotlight answers in a moment; a full walk of the folder
+  /// visits about 300,000 items, so it runs at most once a day, or when Spotlight can't answer.
   func walkLinks() {
     guard !walkingLinks else { return }
     walkingLinks = true
     lastLinkWalk = Date()
     let root = projectHome + "/Documents"
+    let key = "lastFullLinkWalk"
+    let fullDue = Date().timeIntervalSince(UserDefaults.standard.object(forKey: key) as? Date ?? .distantPast) > 86400
     Task.detached(priority: .utility) { [weak self] in
-      let found = Hosted.find(under: root)
-      await self?.linksFound(found)
+      var found = fullDue ? nil : Hosted.spotlight(under: root)
+      if found == nil {
+        found = Hosted.find(under: root)
+        await MainActor.run { UserDefaults.standard.set(Date(), forKey: key) }
+      }
+      await self?.linksFound(found ?? [])
     }
   }
 
@@ -947,7 +983,8 @@ final class Model {
     return out
   }
 
-  private var queued: Set<UUID> { Set(chains.flatMap(\.ids)) }
+  private var queued: Set<UUID> { Set(chains.flatMap(\.ids)).union(startQueue) }
+  private var startingCount: Int { busy.values.filter { if case .starting = $0 { true } else { false } }.count }
 
   // MARK: Settings
 
@@ -1033,6 +1070,11 @@ final class Model {
   func begin() {
     if clearedTasks { save() }
     Snapshotter.clean(keeping: snapshotIDs)
+    Task.detached(priority: .utility) { Launcher.removeEndedJobs() }
+    let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+    pressure.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.memoryPressureAt = Date() } }
+    pressure.resume()
+    pressureSource = pressure
     walkLinks()
     scanNow()
   }
@@ -1097,7 +1139,12 @@ final class Model {
         if !linked.contains(id) {
           busy[id] = nil
           forced.remove(id)
+          if let reason = braked.removeValue(forKey: id) { fail(id, reason); changed = true }
+          // Its launchd job, if this or an earlier session started it there. Done before a restart reuses the name.
+          Launcher.remove(job: Launcher.jobPrefix + id.uuidString)
           if thenStart { startWithNeeds(id) }
+        } else if braked[id] != nil, now.timeIntervalSince(since) >= 3 {
+          forceStop(id)
         } else if !forced.contains(id), now.timeIntervalSince(since) >= 5 {
           forced.insert(id)
         }
@@ -1106,16 +1153,40 @@ final class Model {
           busy[id] = nil
           changed = true
         } else if now.timeIntervalSince(since) >= 60 {
-          // The shell leads its own process group, so this reaches everything it started.
-          killpg(pid, SIGTERM)
+          // Everything it started, including children in their own process groups.
+          if let info = Proc.info(pid) { Launcher.signal(Scanner.tree(of: ProcRef(pid: pid, startMicros: info.startMicros)), SIGTERM) }
           fail(id, "Timed out")
         }
       }
     }
+    brake(found, links: result.links, now: now)
+    for id in startedHere.keys where busy[id] == nil && !linked.contains(id) { startedHere[id] = nil }
+    drainStarts()
     advanceChains()
     queueSnapshots()
     checkLinks(now: now)
     if changed || (!result.links.isEmpty && now.timeIntervalSince(lastSave) > 60) { save() }
+  }
+
+  /// Stops a server this session started once it runs away: too many processes, or too much memory.
+  /// Its row says why. Servers started elsewhere are left alone.
+  private func brake(_ found: [Server], links: [ProcRef: UUID], now: Date) {
+    guard !startedHere.isEmpty else { return }
+    for s in found {
+      guard let id = links[s.root], let since = startedHere[id], busy[id] == nil, braked[id] == nil else { continue }
+      let seconds = Int(now.timeIntervalSince(since))
+      let took = seconds < 60 ? "\(max(1, seconds)) s" : "\(seconds / 60) min"
+      let reason: String
+      if s.processes.count > Self.brakeProcesses {
+        reason = "Stopped: \(s.processes.count.formatted()) processes in \(took)"
+      } else {
+        let bytes = s.processes.reduce(UInt64(0)) { $0 + (Proc.footprint($1.pid) ?? 0) }
+        guard bytes > Self.brakeBytes else { continue }
+        reason = "Stopped: used \((Double(bytes) / Double(1 << 30)).formatted(.number.precision(.fractionLength(1)))) GB"
+      }
+      braked[id] = reason
+      stop(id)
+    }
   }
 
   /// Names a static server after the folder it serves, for entries saved before names followed it (see `Naming.servedFolder`).
@@ -1146,15 +1217,19 @@ final class Model {
 
   // MARK: Snapshots
 
-  /// Takes a snapshot 5 seconds after a server comes up, and again on opening the panel when it's an hour old.
+  /// Takes a snapshot a minute after a server comes up, and again when its card shows and it's an hour old.
+  /// Each one loads the page, which a dev server may compile, so they wait while anything starts or stops
+  /// and for 5 minutes after macOS says memory is low.
   private func queueSnapshots() {
-    guard showPreviews else { return }
+    guard showPreviews, busy.isEmpty, chains.isEmpty, startQueue.isEmpty,
+          Date().timeIntervalSince(memoryPressureAt) > 300 else { return }
     let now = Date()
+    let previewed = preview.flatMap(UUID.init(uuidString:))
     for (id, up) in cameUp {
-      guard busy[id] == nil, let e = history[id], !snapshotter.isBusy(id) else { continue }
+      guard let e = history[id], !snapshotter.isBusy(id), Naming.isCleanCommand(e.command) else { continue }
       let taken = e.snapshotAt ?? .distantPast
-      let fresh = taken < up && now.timeIntervalSince(up) >= 5
-      let stale = isOpen && now.timeIntervalSince(taken) > 3600
+      let fresh = taken < up && now.timeIntervalSince(up) >= 60
+      let stale = previewed == id && now.timeIntervalSince(taken) > 3600
       guard fresh || stale else { continue }
       snapshotter.take(id, port: e.port, done: saveSnapshot(id))
     }
@@ -1221,7 +1296,19 @@ final class Model {
 
   private func canPreview(_ id: String) -> Bool { rows.row(id)?.entryID != nil || link(id) != nil }
 
+  /// Saves within 5 seconds, once however many changes come in.
   func save() {
+    guard saveTimer == nil else { return }
+    let t = Timer(timeInterval: 5, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated { self?.saveNow() }
+    }
+    RunLoop.main.add(t, forMode: .common)
+    saveTimer = t
+  }
+
+  func saveNow() {
+    saveTimer?.invalidate()
+    saveTimer = nil
     try? history.save(to: historyURL)
     lastSave = Date()
   }
@@ -1253,7 +1340,7 @@ final class Model {
       while let head = c.ids.first {
         if up.contains(head) || (c.ids.count > 1 && history[head].map({ listening($0.port) }) == true) {
           c.ids.removeFirst()
-        } else if busy[head] != nil {
+        } else if busy[head] != nil || startQueue.contains(head) {
           kept.append(c)
           continue next
         } else if c.started.contains(head) {
@@ -1294,6 +1381,17 @@ final class Model {
 
   func start(_ id: UUID) {
     guard busy[id] == nil, var e = history[id] else { return }
+    if !Naming.isCleanCommand(e.command), !approvedScripts.contains(id) {
+      startQueue.removeAll { $0 == id }
+      askAboutScript?(id)
+      return
+    }
+    if startingCount >= Self.startLimit {
+      if !startQueue.contains(id) { startQueue.append(id) }
+      return
+    }
+    startQueue.removeAll { $0 == id }
+    approvedScripts.remove(id)
     let dir: String
     if isFolder(e.commandDir) { dir = e.commandDir }
     else if isFolder(e.projectDir) { dir = e.projectDir }
@@ -1302,15 +1400,18 @@ final class Model {
 
     let log = Launcher.logURL(name: e.name)
     do {
-      let pid = try Launcher.spawn(command: e.command, dir: dir, path: e.path, log: log)
+      let started = try Launcher.spawn(command: e.command, dir: dir, path: e.path, log: log, job: id.uuidString)
       e.logPath = log.path
       e.failure = nil
       // Newest of the stopped entries until it links, so pruning can't drop it.
       e.stoppedAt = Date()
       history[id] = e
+      if let ended = started.ended { fail(id, ended); return }
+      let pid = started.pid
       spawned[pid] = id
+      startedHere[id] = Date()
       busy[id] = .starting(pid: pid, since: Date())
-      watcher.watch(pid) { [weak self] status in self?.childExited(pid, status) }
+      watcher.watch(started) { [weak self] reason in self?.childExited(pid, reason) }
       save()
       scanNow()
     } catch {
@@ -1318,9 +1419,34 @@ final class Model {
     }
   }
 
-  private func childExited(_ pid: pid_t, _ status: Int32) {
+  /// Uses another command for a server from now on, like `npm run dev` in place of an agent's script.
+  func useCommand(_ id: UUID, _ command: String, in dir: String) {
+    guard var e = history[id] else { return }
+    e.command = command
+    e.commandDir = dir
+    e.needs = nil
+    history[id] = e
+    save()
+  }
+
+  /// Runs a saved script once, after the person said so.
+  func runScriptOnce(_ id: UUID) {
+    approvedScripts.insert(id)
+    startWithNeeds(id)
+  }
+
+  /// Starts the next waiting servers while there's room.
+  private func drainStarts() {
+    while startingCount < Self.startLimit, let next = startQueue.first {
+      startQueue.removeFirst()
+      start(next)
+    }
+  }
+
+  private func childExited(_ pid: pid_t, _ reason: String?) {
     guard let id = spawned.removeValue(forKey: pid) else { return }
-    if case .starting? = busy[id] { fail(id, Launcher.describe(waitStatus: status)) }
+    if case .starting? = busy[id] { fail(id, reason ?? "Ended") }
+    drainStarts()
     scanNow()
   }
 

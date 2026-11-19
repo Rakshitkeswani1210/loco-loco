@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    model.save()
+    model.saveNow()
   }
 
   /// Turns on Launch at login the first time the app runs from its bundle. Settings turns it off.

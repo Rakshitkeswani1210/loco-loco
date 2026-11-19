@@ -5,6 +5,8 @@ import Foundation
 public struct ProcInfo: Sendable, Hashable {
   public let pid: pid_t
   public let ppid: pid_t
+  /// Its process group. A group outlives the parent that started it.
+  public let pgid: pid_t
   public let uid: uid_t
   /// Microseconds since 1970. With the pid, this identifies a process even after its pid is reused.
   public let startMicros: UInt64
@@ -32,7 +34,7 @@ public enum Proc {
     let name = withUnsafeBytes(of: bi.pbi_name) { cString($0) }
     let comm = withUnsafeBytes(of: bi.pbi_comm) { cString($0) }
     return ProcInfo(
-      pid: pid, ppid: pid_t(bi.pbi_ppid), uid: bi.pbi_uid,
+      pid: pid, ppid: pid_t(bi.pbi_ppid), pgid: pid_t(bi.pbi_pgid), uid: bi.pbi_uid,
       startMicros: UInt64(bi.pbi_start_tvsec) * 1_000_000 + UInt64(bi.pbi_start_tvusec),
       name: name.isEmpty ? comm : name)
   }
@@ -56,6 +58,15 @@ public enum Proc {
       if port > 0 { ports.insert(port) }
     }
     return ports
+  }
+
+  /// Memory the process uses, as Activity Monitor counts it (its footprint), in bytes.
+  public static func footprint(_ pid: pid_t) -> UInt64? {
+    var info = rusage_info_v2()
+    let rc = withUnsafeMutablePointer(to: &info) {
+      $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) }
+    }
+    return rc == 0 ? info.ri_phys_footprint : nil
   }
 
   public static func cwd(_ pid: pid_t) -> String? {

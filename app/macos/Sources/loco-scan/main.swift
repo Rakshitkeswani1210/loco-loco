@@ -45,12 +45,13 @@ case "run":
   guard argv.count >= 3 else { print("usage: loco-scan run <dir> <command>"); exit(2) }
   let dir = argv[1], command = argv[2...].joined(separator: " ")
   let log = URL(fileURLWithPath: "/tmp/loco-scan-run.log")
-  let pid = try Launcher.spawn(command: command, dir: dir, path: ProcessInfo.processInfo.environment["PATH"], log: log)
-  print("spawned \(pid), log \(log.path)")
+  let started = try Launcher.spawn(command: command, dir: dir, path: ProcessInfo.processInfo.environment["PATH"], log: log, job: "loco-scan")
+  if let ended = started.ended { print(ended); exit(1) }
+  let pid = started.pid
+  print("spawned \(pid)\(started.job.map { " as \($0)" } ?? ""), log \(log.path)")
   let t0 = Date()
   while Date().timeIntervalSince(t0) < 30 {
-    var status: Int32 = 0
-    if waitpid(pid, &status, WNOHANG) == pid { print(Launcher.describe(waitStatus: status)); exit(1) }
+    if !Proc.isAlive(pid) { print(started.job.flatMap { Launcher.job($0).exitCode } ?? "ended"); started.job.map(Launcher.remove(job:)); exit(1) }
     if let s = Scanner.scan(home: home).first(where: { $0.processes.contains { $0.pid == pid } }) {
       print("listening on \(s.ports) as \(s.name) after \(Int(Date().timeIntervalSince(t0) * 1000)) ms, root \(s.root.pid)")
       list([s])

@@ -115,6 +115,7 @@ final class AppController: NSObject, NSWindowDelegate {
     }
 
     model.perform = { [weak self] in self?.handle($0) }
+    model.askAboutScript = { [weak self] id in DispatchQueue.main.async { self?.confirmScript(id) } }
     model.onFrames = { [weak self] in self?.input.updateToolTips() }
     model.restoreKeys = { [weak self] in
       guard let self else { return }
@@ -608,12 +609,43 @@ final class AppController: NSObject, NSWindowDelegate {
     popUp(menu, for: id, at: point)
   }
 
-  /// More than 5 asks first.
+  /// More than 3 asks first. They start 2 at a time.
   private func restartProject(_ root: String) {
     let n = model.stoppedInProject(root).count
     guard n > 0 else { return }
-    if n > 5, !alert("Restart all \(n) in \(model.projectName(root))?", info: nil, action: "Restart all", destructive: false) { return }
+    let info = "They start \(Model.startLimit) at a time."
+    if n > 3, !alert("Restart all \(n) in \(model.projectName(root))?", info: info, action: "Restart all", destructive: false) { return }
     model.restartProject(root)
+  }
+
+  /// A saved command that does more than start the server, like an agent's `sed -i … && python3 shots.py`.
+  /// Offers the project's own dev command instead. Without one, it shows the script and runs it only on a yes.
+  private func confirmScript(_ id: UUID) {
+    guard let e = model.history[id] else { return }
+    let command = e.command.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+    let script = command.count > 400 ? String(command.prefix(400)) + "…" : command
+    let suggestion = Naming.suggestedCommand(dir: e.projectDir)
+    let folder = Naming.abbreviate(e.projectDir, home: NSHomeDirectory())
+    let a = NSAlert()
+    a.messageText = "\(e.name) was saved with a script that does more than start it"
+    var info = "Restart would run all of it again:\n\n\(script)"
+    if let suggestion { info += "\n\nLoco Loco can start it with \(suggestion) in \(folder) instead." }
+    a.informativeText = info
+    if let suggestion {
+      a.addButton(withTitle: "Start with \(suggestion)")
+      a.addButton(withTitle: "Cancel")
+      a.addButton(withTitle: "Run the script")
+    } else {
+      a.addButton(withTitle: "Run the script")
+      a.addButton(withTitle: "Cancel")
+    }
+    let response = runAlert(a)
+    if let suggestion, response == .alertFirstButtonReturn {
+      model.useCommand(id, suggestion, in: e.projectDir)
+      model.startWithNeeds(id)
+    } else if suggestion == nil ? response == .alertFirstButtonReturn : response == .alertThirdButtonReturn {
+      model.runScriptOnce(id)
+    }
   }
 
   private func openFolder(_ folder: URL, with bundleID: String) {

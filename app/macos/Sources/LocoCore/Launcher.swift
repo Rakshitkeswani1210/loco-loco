@@ -64,10 +64,25 @@ public enum Launcher {
 
   public enum SpawnError: Error { case failed(Int32) }
 
-  /// Runs `command` with zsh in a new session, from `dir`, with output appended to `log`.
-  /// The server outlives Loco Loco. Watch the pid with `ChildWatcher` to reap it.
-  public static func spawn(command: String, dir: String, path: String?, log: URL) throws -> pid_t {
+  /// A server Loco Loco started: its first process, and the launchd job that runs it, when it has one.
+  public struct Started: Sendable {
+    public let pid: pid_t
+    public let job: String?
+    /// Set when it ended before it could be watched: "Exited with code 1".
+    public var ended: String? = nil
+  }
+
+  /// The launchd label prefix of servers Loco Loco starts.
+  public static let jobPrefix = "com.rakshit.locoloco.server."
+  /// Logs are trimmed to this many bytes, from the end, each time their server starts.
+  public static let logLimit = 2 << 20
+
+  /// Runs `command` with zsh from `dir`, with output appended to `log`.
+  /// It runs as its own launchd job, named `job`, so macOS counts it apart from Loco Loco and it outlives Loco Loco.
+  /// When launchd refuses, it starts as a child in a new session instead. Watch it with `ExitWatcher`.
+  public static func spawn(command: String, dir: String, path: String?, log: URL, job: String) throws -> Started {
     try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+    trim(log, to: logLimit)
     let stamp = Date().formatted(.dateTime.year().month().day().hour().minute().second())
     let header = "\n[Loco Loco] \(stamp) in \(dir)\n$ \(command)\n\n"
     if let h = FileHandle(forWritingAtPath: log.path) ?? {
@@ -79,6 +94,121 @@ public enum Launcher {
       try? h.close()
     }
 
+    // The PATH the server first ran with. Without it, a login shell finds Homebrew and friends.
+    let argv = path == nil ? ["/bin/zsh", "-l", "-c", command] : ["/bin/zsh", "-c", command]
+    let parent = ProcessInfo.processInfo.environment
+    var env = ["PATH": path ?? "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/zsh", "LANG": parent["LANG"] ?? "en_US.UTF-8"]
+    for k in ["HOME", "USER", "LOGNAME", "TMPDIR"] { if let v = parent[k] { env[k] = v } }
+    // Python holds back stdout written to a file, which would leave the log empty while the server runs.
+    env["PYTHONUNBUFFERED"] = "1"
+
+    switch launchJob(label: jobPrefix + job, argv: argv, env: env, dir: dir, log: log) {
+    case let .running(pid): return Started(pid: pid, job: jobPrefix + job)
+    case let .ended(reason): return Started(pid: 0, job: nil, ended: reason)
+    case .refused: return Started(pid: try spawnChild(argv: argv, env: env, dir: dir, log: log), job: nil)
+    }
+  }
+
+  /// Keeps the last `limit` bytes of a log, from the start of a line.
+  static func trim(_ log: URL, to limit: Int) {
+    guard let size = (try? FileManager.default.attributesOfItem(atPath: log.path))?[.size] as? Int, size > limit,
+          let h = FileHandle(forReadingAtPath: log.path) else { return }
+    defer { try? h.close() }
+    try? h.seek(toOffset: UInt64(size - limit))
+    guard var tail = try? h.readToEnd() else { return }
+    if let nl = tail.firstIndex(of: 10) { tail = tail[(nl + 1)...] }
+    try? (Data("[Loco Loco] Older output trimmed.\n".utf8) + tail).write(to: log, options: .atomic)
+  }
+
+  // MARK: launchd
+
+  private static var domain: String { "gui/\(getuid())" }
+
+  enum Launch { case running(pid_t), ended(String), refused }
+
+  /// Loads a one-shot job that runs now and isn't restarted.
+  static func launchJob(label: String, argv: [String], env: [String: String], dir: String, log: URL) -> Launch {
+    remove(job: label)
+    let plist: [String: Any] = [
+      "Label": label, "ProgramArguments": argv, "EnvironmentVariables": env, "WorkingDirectory": dir,
+      "StandardInPath": "/dev/null", "StandardOutPath": log.path, "StandardErrorPath": log.path,
+      "RunAtLoad": true, "KeepAlive": false,
+      // Servers that leave a child behind when their shell ends keep running, as they did from a terminal.
+      "AbandonProcessGroup": true,
+      // The priority a terminal gives what it runs. launchd's default for agents is lower.
+      "ProcessType": "Interactive",
+    ]
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Loco Loco jobs")
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appendingPathComponent(label + ".plist")
+    guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
+          (try? data.write(to: file, options: .atomic)) != nil else { return .refused }
+    defer { try? FileManager.default.removeItem(at: file) }
+    guard launchctl(["bootstrap", domain, file.path]).status == 0 else { return .refused }
+    // launchd starts it at once. Its pid shows a moment later.
+    for _ in 0..<40 {
+      let info = job(label)
+      if let pid = info.pid { return .running(pid) }
+      if let code = info.exitCode { remove(job: label); return .ended(code) }
+      usleep(25_000)
+    }
+    remove(job: label)
+    return .ended("Didn't start")
+  }
+
+  public struct JobInfo: Sendable {
+    public var pid: pid_t?
+    /// "Exited with code 1" or "Stopped by signal 9" once it has ended.
+    public var exitCode: String?
+  }
+
+  /// What launchd knows about a job. Empty when it isn't loaded.
+  public static func job(_ label: String) -> JobInfo {
+    let out = launchctl(["print", "\(domain)/\(label)"])
+    guard out.status == 0 else { return JobInfo() }
+    var info = JobInfo()
+    for line in out.text.split(separator: "\n") {
+      let t = line.trimmingCharacters(in: .whitespaces)
+      if t.hasPrefix("pid = "), let p = pid_t(t.dropFirst(6)) { info.pid = p }
+      if t.hasPrefix("last exit code = "), let c = Int(t.dropFirst(17)) { info.exitCode = "Exited with code \(c)" }
+      if t.hasPrefix("last terminating signal = ") {
+        info.exitCode = "Stopped by " + t.dropFirst(26).split(separator: ":").first.map(String.init)!.lowercased()
+      }
+    }
+    return info
+  }
+
+  /// Unloads a job. A process still running in it gets SIGTERM from launchd.
+  public static func remove(job label: String) {
+    _ = launchctl(["bootout", "\(domain)/\(label)"])
+  }
+
+  /// Jobs Loco Loco started that have ended, left from a session that quit while they ran. Running ones stay.
+  public static func removeEndedJobs() {
+    let out = launchctl(["list"])
+    for line in out.text.split(separator: "\n") {
+      let cols = line.split(separator: "\t", omittingEmptySubsequences: false)
+      guard cols.count == 3, cols[0] == "-", cols[2].hasPrefix(jobPrefix) else { continue }
+      remove(job: String(cols[2]))
+    }
+  }
+
+  private static func launchctl(_ args: [String]) -> (status: Int32, text: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return (-1, "") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+  }
+
+  // MARK: Child
+
+  private static func spawnChild(argv: [String], env: [String: String], dir: String, log: URL) throws -> pid_t {
     var actions = posix_spawn_file_actions_t(nil as OpaquePointer?)
     posix_spawn_file_actions_init(&actions)
     defer { posix_spawn_file_actions_destroy(&actions) }
@@ -106,14 +236,7 @@ public enum Launcher {
     posix_spawnattr_setsigdefault(&attr, &all)
     posix_spawnattr_setsigmask(&attr, &none)
 
-    // The PATH the server first ran with. Without it, a login shell finds Homebrew and friends.
-    let argv = path == nil ? ["/bin/zsh", "-l", "-c", command] : ["/bin/zsh", "-c", command]
-    let env = ProcessInfo.processInfo.environment
-    var envp = ["PATH=" + (path ?? "/usr/bin:/bin:/usr/sbin:/sbin"), "SHELL=/bin/zsh", "LANG=" + (env["LANG"] ?? "en_US.UTF-8")]
-    for k in ["HOME", "USER", "LOGNAME", "TMPDIR"] { if let v = env[k] { envp.append("\(k)=\(v)") } }
-    // Python holds back stdout written to a file, which would leave the log empty while the server runs.
-    envp.append("PYTHONUNBUFFERED=1")
-
+    let envp = env.map { "\($0.key)=\($0.value)" }
     var pid: pid_t = 0
     let rc = withCStrings(argv) { a in withCStrings(envp) { e in posix_spawn(&pid, "/bin/zsh", &actions, &attr, a, e) } }
     guard rc == 0 else { throw SpawnError.failed(rc) }
@@ -134,27 +257,39 @@ public enum Launcher {
   }
 }
 
-/// Reaps processes Loco Loco started and reports how they ended.
+/// Reports how a server Loco Loco started ended. A child is reaped; a launchd job is read and unloaded.
 @MainActor
-public final class ChildWatcher {
+public final class ExitWatcher {
   private var sources: [pid_t: DispatchSourceProcess] = [:]
 
   public init() {}
 
-  public func watch(_ pid: pid_t, exited: @escaping @MainActor (Int32) -> Void) {
+  /// `exited` gets "Exited with code 1" or "Stopped by signal 9", or nil when that's unknown.
+  public func watch(_ started: Launcher.Started, exited: @escaping @MainActor (String?) -> Void) {
+    let pid = started.pid
     let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
-    let reap: @MainActor () -> Void = { [weak self] in
+    let end: @MainActor () -> Void = { [weak self] in
       guard let self, let s = self.sources.removeValue(forKey: pid) else { return }
       s.cancel()
-      var status: Int32 = 0
-      while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
-      exited(status)
+      if let job = started.job {
+        let code = Launcher.job(job).exitCode
+        Launcher.remove(job: job)
+        exited(code)
+      } else {
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+        exited(Launcher.describe(waitStatus: status))
+      }
     }
-    source.setEventHandler { MainActor.assumeIsolated { reap() } }
+    source.setEventHandler { MainActor.assumeIsolated { end() } }
     sources[pid] = source
     source.resume()
-    // A child that exited before the source was set up never fires it.
-    var info = siginfo_t()
-    if waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0, info.si_pid == pid { reap() }
+    // One that ended before the source was set up never fires it.
+    if started.job != nil {
+      if !Proc.isAlive(pid) { end() }
+    } else {
+      var info = siginfo_t()
+      if waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0, info.si_pid == pid { end() }
+    }
   }
 }
