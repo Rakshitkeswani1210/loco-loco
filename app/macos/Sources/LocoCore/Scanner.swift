@@ -138,6 +138,8 @@ public enum Scanner {
       let rootArgs = args(root)
       if let script = Naming.shellScript(rootArgs.argv), Naming.isCleanCommand(script) {
         command = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The shell has already run the script's `cd`, so the folder it started from sits above where it is now.
+        commandDir = Naming.startDir(command: command, cwd: commandDir)
       } else {
         // The top process that isn't a shell script. For a dev server, it must also run inside the project, which
         // skips a harness that starts servers from elsewhere (`cd /tmp && python3 shots.py`).

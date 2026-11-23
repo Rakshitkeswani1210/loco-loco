@@ -143,6 +143,28 @@ public enum Naming {
     return word[..<eq].allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
   }
 
+  /// The folder to run `command` from, given the folder its shell was in when it was seen. A shell that ran
+  /// `cd ts/apps/web && pnpm start` already sits in ts/apps/web, and running the `cd` again from there fails,
+  /// so a leading relative `cd` that the folder already ends with is undone. Anything else keeps `cwd`.
+  public static func startDir(command: String, cwd: String) -> String {
+    var parts: [String] = []
+    for step in steps(command) {
+      let words = step.split(separator: " ", maxSplits: 1).map(String.init)
+      guard words.first == "cd", words.count == 2 else { break }
+      let path = words[1].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+      // Absolute, home or variable paths land in the same place from anywhere.
+      if path.hasPrefix("/") || path.hasPrefix("~") || path.hasPrefix("$") { parts = []; continue }
+      let comps = path.split(separator: "/").map(String.init).filter { $0 != "." }
+      guard !comps.isEmpty, !comps.contains("..") else { return cwd }
+      parts += comps
+    }
+    guard !parts.isEmpty else { return cwd }
+    let suffix = "/" + parts.joined(separator: "/")
+    let trimmed = cwd.hasSuffix("/") ? String(cwd.dropLast()) : cwd
+    guard trimmed.hasSuffix(suffix), trimmed.count > suffix.count else { return cwd }
+    return String(trimmed.dropLast(suffix.count))
+  }
+
   /// What starts a folder's dev server from its package.json: `pnpm dev`, `yarn dev`, `bun run dev` or `npm run dev`,
   /// else the same with `start`. Nil when there is neither.
   public static func suggestedCommand(dir: String, read: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {

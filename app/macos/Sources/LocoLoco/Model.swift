@@ -1393,7 +1393,9 @@ final class Model {
     startQueue.removeAll { $0 == id }
     approvedScripts.remove(id)
     let dir: String
-    if isFolder(e.commandDir) { dir = e.commandDir }
+    // Entries saved before `Naming.startDir` hold the folder after the command's own `cd`.
+    let commandDir = Naming.startDir(command: e.command, cwd: e.commandDir)
+    if isFolder(commandDir) { dir = commandDir }
     else if isFolder(e.projectDir) { dir = e.projectDir }
     else { fail(id, "Folder not found"); return }
     if let p = e.ports.first(where: Launcher.portInUse) { fail(id, "Port \(p) in use"); return }

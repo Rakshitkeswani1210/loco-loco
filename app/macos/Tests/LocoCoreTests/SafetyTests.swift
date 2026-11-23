@@ -110,3 +110,23 @@ import Testing
     #expect(Hosted.projects(fromSpotlight: out) == ["/Users/me/Documents/Acme /cowork-kit/hosted", "/Users/me/Documents/Widgets/hosted"])
   }
 }
+
+@Suite struct StartDirTests {
+  let app = "/Users/me/Documents/Acme/ts/apps/design-system"
+
+  @Test func aRelativeCdTheShellAlreadyRanIsUndone() {
+    #expect(Naming.startDir(command: "cd ts/apps/design-system && pnpm start", cwd: app) == "/Users/me/Documents/Acme")
+    #expect(Naming.startDir(command: #"cd "./ts/apps/design-system/" && pnpm start"#, cwd: app) == "/Users/me/Documents/Acme")
+    #expect(Naming.startDir(command: "cd ts && cd apps/design-system && node proxy.mjs 5191", cwd: app) == "/Users/me/Documents/Acme")
+  }
+
+  @Test func otherCommandsKeepTheFolder() {
+    #expect(Naming.startDir(command: "pnpm start", cwd: app) == app)
+    #expect(Naming.startDir(command: "cd /Users/me/Documents/Acme/ts/apps/design-system && pnpm start", cwd: app) == app)
+    #expect(Naming.startDir(command: "cd ~/Documents/Acme/ts/apps/design-system && pnpm start", cwd: app) == app)
+    #expect(Naming.startDir(command: "cd ../web && pnpm start", cwd: app) == app)
+    // Already run from the folder above: the folder doesn't end with the cd, so it stays.
+    #expect(Naming.startDir(command: "cd ts/apps/design-system && pnpm start", cwd: "/Users/me/Documents/Acme") == "/Users/me/Documents/Acme")
+    #expect(Naming.startDir(command: "cd design-system && pnpm start", cwd: "/design-system") == "/design-system")
+  }
+}
