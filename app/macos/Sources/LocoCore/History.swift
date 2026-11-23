@@ -115,7 +115,7 @@ public struct History: Sendable {
     let before = entries.count
     entries.removeAll { e in
       guard let stopped = e.stoppedAt else { return false }
-      return Naming.isTask(command: e.command, ports: e.ports, age: stopped.timeIntervalSince(e.startedAt))
+      return Naming.isTask(command: e.command, ports: e.ports, age: stopped.timeIntervalSince(e.startedAt), cwd: e.commandDir)
     }
     return before - entries.count
   }

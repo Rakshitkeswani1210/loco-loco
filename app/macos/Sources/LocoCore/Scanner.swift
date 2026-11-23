@@ -170,7 +170,7 @@ public enum Scanner {
 
       // Tests and scripts that open a port for a moment show only with app and macOS servers, and leave no history.
       let age = Date().timeIntervalSince(table[g.listener]?.startDate ?? rootInfo.startDate)
-      let isTask = isDev && !procs.contains { known.contains($0.pid) } && Naming.isTask(command: command, ports: Array(g.ports), age: age)
+      let isTask = isDev && !procs.contains { known.contains($0.pid) } && Naming.isTask(command: command, ports: Array(g.ports), age: age, cwd: commandDir)
 
       servers.append(Server(
         root: ProcRef(pid: root, startMicros: rootInfo.startMicros),

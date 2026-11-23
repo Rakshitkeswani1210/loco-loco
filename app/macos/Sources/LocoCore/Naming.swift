@@ -165,6 +165,45 @@ public enum Naming {
     return String(trimmed.dropLast(suffix.count))
   }
 
+  static let interpreters: Set<String> = ["python", "node", "bun", "deno", "ruby", "bash", "sh", "zsh", "php", "perl", "tsx", "ts-node"]
+
+  /// The script file a command runs: `/tmp/crawl.py` in `python3 /tmp/crawl.py`, or the program itself when it's a
+  /// path (`./serve.sh`). Relative paths count from `cwd` and the command's own `cd`s. Nil for `python3 -m …`,
+  /// `node -e …`, `npm run dev` and other commands that don't name a file.
+  public static func scriptPath(command: String, cwd: String) -> String? {
+    var dir = startDir(command: command, cwd: cwd)
+    func resolve(_ path: String) -> String {
+      let p = (path as NSString).expandingTildeInPath
+      return ((p.hasPrefix("/") ? p : (dir as NSString).appendingPathComponent(p)) as NSString).standardizingPath
+    }
+    var work: String?
+    for step in steps(command) {
+      let words = shellWords(step)
+      if words.first == "cd", words.count >= 2 { dir = resolve(words[1]); continue }
+      if !isSetupStep(step) { work = step }
+    }
+    guard let work else { return nil }
+    var words = shellWords(work)[...]
+    while let w = words.first, isAssignment(w) || ["exec", "env", "nohup", "command", "time"].contains(w) { words.removeFirst() }
+    guard let program = words.first else { return nil }
+    let tool = baseName(program).lowercased()
+    let isInterpreter = interpreters.contains(tool) || tool.range(of: #"^(python|node|ruby|php|perl)[0-9.]*$"#, options: .regularExpression) != nil
+    if !isInterpreter {
+      return program.contains("/") ? resolve(program) : nil
+    }
+    for arg in words.dropFirst() {
+      if ["-m", "-c", "-e", "--eval", "-p", "--print"].contains(arg) { return nil }
+      if arg.hasPrefix("-") { continue }
+      return scriptExtensions.contains((arg as NSString).pathExtension.lowercased()) ? resolve(arg) : nil
+    }
+    return nil
+  }
+
+  /// A path in a folder macOS or an agent clears: /tmp, /private/tmp, /var/folders.
+  public static func isTemp(_ path: String) -> Bool {
+    ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].contains { path.hasPrefix($0) }
+  }
+
   /// What starts a folder's dev server from its package.json: `pnpm dev`, `yarn dev`, `bun run dev` or `npm run dev`,
   /// else the same with `start`. Nil when there is neither.
   public static func suggestedCommand(dir: String, read: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {
@@ -400,10 +439,13 @@ public enum Naming {
   static let taskScripts: Set<String> = ["test", "build", "lint", "typecheck", "check", "gen"]
   static let taskTools: Set<String> = ["vitest", "jest", "pytest", "tsc", "eslint"]
 
-  /// A job that opens a port on the way, not a server: a test run, a build, or anything young on a random port,
-  /// like a script that serves a site to a browser it's driving. Hidden until it outlasts `taskSeconds`.
-  public static func isTask(command: String, ports: [UInt16], age: TimeInterval) -> Bool {
+  /// A job that opens a port on the way, not a server: a test run, a build, a script kept in a temp folder (an
+  /// agent's `python3 /tmp/crawl.py`, deleted once it's done), or anything young on a random port, like a script
+  /// that serves a site to a browser it's driving. Hidden until it outlasts `taskSeconds`.
+  /// - Parameter cwd: the folder the command runs from, to find a relative script. Nil skips the temp check.
+  public static func isTask(command: String, ports: [UInt16], age: TimeInterval, cwd: String? = nil) -> Bool {
     if isTaskCommand(command) { return true }
+    if let cwd, let script = scriptPath(command: command, cwd: cwd), isTemp(script) { return true }
     guard let lowest = ports.min() else { return false }
     return randomPorts.contains(lowest) && age < taskSeconds
   }

@@ -130,3 +130,32 @@ import Testing
     #expect(Naming.startDir(command: "cd design-system && pnpm start", cwd: "/design-system") == "/design-system")
   }
 }
+
+@Suite struct TempScriptTests {
+  let proj = "/Users/me/Documents/Acme/web"
+
+  @Test func theScriptFileIsFoundInTheCommand() {
+    #expect(Naming.scriptPath(command: "python3 /tmp/crawl.py", cwd: proj) == "/tmp/crawl.py")
+    #expect(Naming.scriptPath(command: "python3 -u scripts/serve.py --port 3611", cwd: proj) == proj + "/scripts/serve.py")
+    #expect(Naming.scriptPath(command: "cd tools && node proxy.mjs 5191", cwd: proj) == proj + "/tools/proxy.mjs")
+    #expect(Naming.scriptPath(command: "PORT=4000 exec node /private/tmp/run/server.js", cwd: proj) == "/private/tmp/run/server.js")
+    #expect(Naming.scriptPath(command: "./serve.sh", cwd: proj) == proj + "/serve.sh")
+  }
+
+  @Test func commandsWithoutAFileHaveNone() {
+    #expect(Naming.scriptPath(command: "python3 -m http.server 3601 -d out", cwd: proj) == nil)
+    #expect(Naming.scriptPath(command: "npm run dev", cwd: proj) == nil)
+    #expect(Naming.scriptPath(command: "npx next dev -p 3610", cwd: proj) == nil)
+    #expect(Naming.scriptPath(command: "node -e 'require(\"http\").createServer().listen(3000)'", cwd: proj) == nil)
+  }
+
+  @Test func aScriptInATempFolderIsAJob() {
+    #expect(Naming.isTask(command: "python3 /tmp/crawl.py", ports: [3611], age: 3000, cwd: proj))
+    #expect(Naming.isTask(command: "python3 serve.py", ports: [8000], age: 3000, cwd: "/private/tmp/agent/scratchpad"))
+    #expect(Naming.isTask(command: "node /var/folders/xy/T/shot.mjs", ports: [4000], age: 3000, cwd: proj))
+    // A static server in a temp folder names no script, so it stays a server.
+    #expect(!Naming.isTask(command: "python3 -m http.server 8852", ports: [8852], age: 3000, cwd: "/private/tmp/agent/scratchpad"))
+    #expect(!Naming.isTask(command: "python3 scripts/serve.py", ports: [3611], age: 3000, cwd: proj))
+    #expect(!Naming.isTask(command: "python3 /tmp/crawl.py", ports: [3611], age: 3000))
+  }
+}

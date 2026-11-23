@@ -1398,6 +1398,11 @@ final class Model {
     if isFolder(commandDir) { dir = commandDir }
     else if isFolder(e.projectDir) { dir = e.projectDir }
     else { fail(id, "Folder not found"); return }
+    // A script that's gone, like an agent's file in /tmp, would only fail with "Exited with code 2".
+    if let script = Naming.scriptPath(command: e.command, cwd: dir), !FileManager.default.fileExists(atPath: script) {
+      fail(id, "Script not found: \(Naming.baseName(script))")
+      return
+    }
     if let p = e.ports.first(where: Launcher.portInUse) { fail(id, "Port \(p) in use"); return }
 
     let log = Launcher.logURL(name: e.name)
