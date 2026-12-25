@@ -5,7 +5,9 @@ import SwiftUI
 /// A borderless panel that takes keyboard focus without activating the app, like a menu.
 final class PanelWindow: NSPanel {
   init() {
-    super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+    super.init(contentRect: .zero, styleMask: [.borderless, .miniaturizable, .nonactivatingPanel], backing: .buffered, defer: true)
+    // The Dock shows it over the minimized window.
+    title = "Loco Loco"
     isFloatingPanel = true
     backgroundColor = .clear
     isOpaque = false
@@ -81,7 +83,13 @@ final class AppController: NSObject, NSWindowDelegate {
     return CGPoint(x: p[0], y: p[1])
   }()
   /// The panel is open where you moved it. It stays open while you use other windows.
-  private(set) var isMoved = false
+  private(set) var isMoved = false {
+    didSet {
+      guard isMoved != oldValue else { return }
+      let slide = panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      withAnimation(slide ? .easeOut(duration: 0.15) : nil) { model.isWindow = isMoved }
+    }
+  }
   /// Where the pointer and the panel were when a drag began.
   private var dragFrom: (pointer: CGPoint, origin: CGPoint)?
   private static let placeKey = "panelPlace"
@@ -191,7 +199,8 @@ final class AppController: NSObject, NSWindowDelegate {
   // MARK: Open and close
 
   @objc func toggle() {
-    if panel.isVisible && !closing { closeOrBringHere() }
+    if panel.isMiniaturized { restore() }
+    else if panel.isVisible && !closing { closeOrBringHere() }
     else if !closing, Date().timeIntervalSince(closedAt) > 0.3 { open(centeredOn: nil) }
   }
 
@@ -202,7 +211,8 @@ final class AppController: NSObject, NSWindowDelegate {
 
   /// The keyboard shortcut: opens the panel where you moved it, else in the middle of the screen with the pointer, or closes it.
   func toggleCentered() {
-    if panel.isVisible && !closing { closeOrBringHere() }
+    if panel.isMiniaturized { restore() }
+    else if panel.isVisible && !closing { closeOrBringHere() }
     else if !closing {
       let mouse = NSEvent.mouseLocation
       open(centeredOn: NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)
@@ -278,6 +288,35 @@ final class AppController: NSObject, NSWindowDelegate {
       if let app = returnFocusTo, !app.isTerminated { app.activate() } else { NSApp.deactivate() }
     }
     returnFocusTo = nil
+  }
+
+  /// Into the Dock, as it is. Only a panel you moved is a window, so only that one minimizes.
+  func minimize() {
+    guard isMoved, holdOpen == 0, panel.isVisible, !closing else { return }
+    dragFrom = nil
+    model.pointer = nil
+    model.hover()
+    panel.miniaturize(nil)
+  }
+
+  /// Out of the Dock, from the octopus or the shortcut. A click in the Dock does the first half by itself.
+  private func restore() {
+    panel.deminiaturize(nil)
+    panel.makeKeyAndOrderFront(nil)
+  }
+
+  func windowDidMiniaturize(_ notification: Notification) { model.isOpen = false }
+
+  func windowDidDeminiaturize(_ notification: Notification) {
+    guard movedFrame() != nil else {
+      // Its screen went away while it was in the Dock.
+      panel.orderOut(nil)
+      open(centeredOn: nil)
+      return
+    }
+    model.isOpen = true
+    layout()
+    if !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
   }
 
   func windowDidResignKey(_ notification: Notification) {
@@ -389,6 +428,7 @@ final class AppController: NSObject, NSWindowDelegate {
     case .more: showMoreMenu()
     case .settings: openSettings()
     case .close: close()
+    case .minimize: minimize()
     }
   }
 

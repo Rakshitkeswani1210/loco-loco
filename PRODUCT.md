@@ -45,7 +45,7 @@ It records how each server was started (folder + command), so Restart works even
 - On the Mac, settings live in a small Settings window (⌘, or Settings… in the ··· menu), including Appearance (System, Light or Dark) and a Transparent background switch. On Windows they live in the ··· menu.
 - Mac: projects on the left, their pages on the right, one size in every state (752 × 534). A page is a picture, its name and its project: no port numbers. "Rename project…" is in the right-click menus. Worktrees follow their main repo, and a Clover board belongs to the project it shows. Not yet on Windows.
 - Mac: the place's name is a heading, with Start all and Stop all beside it. Point at a page for Stop, or for Copy link on a hosted one. Start all never opens browser tabs.
-- Mac: the panel hangs from the octopus until it's dragged by its top bar. Then it's a window: it stays open, and remembers its place.
+- Mac: the panel hangs from the octopus until it's dragged by its top bar. Then it's a window: it stays open, remembers its place, and has a window's close and minimize buttons.
 - Mac: a click opens a page. A stopped one starts what it needs, then itself, on a free port when its own is taken, and opens once it has loaded. Pictures are read-only page loads, kept in Caches. Not yet on Windows.
 - Mac: search across every page and hosted link, by name, project, folder, command and page title. Browse first, search second, GitHub Copilot last: it gets the question and the names, projects and dates of pages, has no tools, can only answer with pages from the list, and asks before its first use.
 - Mac: test runs, builds and anything young on a random port count as jobs, not servers: no row, no history, no snapshot, unless "Show app and macOS servers" is on.

@@ -71,6 +71,8 @@ enum Command {
   case more
   case settings
   case close
+  /// Into the Dock.
+  case minimize
 }
 
 enum Appearance: String, CaseIterable {
@@ -192,7 +194,8 @@ final class Model {
 
   /// The page or project under the pointer or picked with the arrow keys.
   var highlight: String?
-  /// The button under the pointer: `btn:<name>`, `log:<page>`, `act:<page>` for the one on its picture, `menu` or `search`.
+  /// The button under the pointer: `btn:<name>`, `log:<page>`, `act:<page>` for the one on its picture, `win:<name>` for the
+  /// window's own, `menu` or `search`.
   var hot: String?
   /// The button held down.
   var down: String?
@@ -217,12 +220,14 @@ final class Model {
   }
 
   /// The panel has the keyboard. Open without it, as when it was moved and left there, it looks around less often.
-  @ObservationIgnored var isKey = false {
+  var isKey = false {
     didSet {
       guard isKey != oldValue, isOpen else { return }
       if isKey { scanNow(); recheckLinks() } else { holdOrder() }
     }
   }
+  /// You moved the panel, so it's a window, with a window's close and minimize buttons.
+  var isWindow = false
   /// The panel opened on what the last scan saw, so the order is taken again after the next one.
   @ObservationIgnored private var orderIsOld = false
   @ObservationIgnored private var timer: Timer?
@@ -1209,7 +1214,7 @@ final class Model {
       else if id.hasPrefix("row:side:") { if inSide { t.row = String(id.dropFirst(4)) } }
       else if id.hasPrefix("row:tab:") { t.row = String(id.dropFirst(4)) }
       else if id.hasPrefix("row:") { if inGrid { t.row = String(id.dropFirst(4)) } }
-      else if id.hasPrefix("btn:") || ["menu", "search", "searchClose"].contains(id) { t.hot = id }
+      else if id.hasPrefix("btn:") || id.hasPrefix("win:") || ["menu", "search", "searchClose"].contains(id) { t.hot = id }
     }
     return t
   }

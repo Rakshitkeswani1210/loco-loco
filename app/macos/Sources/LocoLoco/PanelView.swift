@@ -53,21 +53,24 @@ struct PanelRoot: View {
 // MARK: Header
 
 /// The octopus, Local and Hosted with their counts, search and the ··· menu. Search takes the place of the tabs.
+/// Once you move the panel, close and minimize come first and the rest makes room.
 struct PanelHeader: View {
   let model: Model
 
   var body: some View {
+    let room: CGFloat = model.isWindow ? 72 : 0
     ZStack(alignment: .topLeading) {
-      Image(nsImage: Self.octopus).renderingMode(.template).foregroundStyle(Palette.label).at(12, 12).accessibilityHidden(true)
+      if model.isWindow { WindowButtons(model: model).at(7.5, 8).transition(.opacity) }
+      Image(nsImage: Self.octopus).renderingMode(.template).foregroundStyle(Palette.label).at(12 + room, 12).accessibilityHidden(true)
       if model.searching {
         HStack(spacing: 6) {
           MagnifierIcon()
           SearchField(model: model).frameID("searchField")
         }
         .padding(.horizontal, 8)
-        .frame(width: 672, height: 28)
+        .frame(width: 672 - room, height: 28)
         .background { RoundedRectangle(cornerRadius: Metrics.rowRadius, style: .continuous).fill(Palette.hover) }
-        .at(40, 6)
+        .at(40 + room, 6)
         button("searchClose", label: "Close search", action: { model.endSearch() }) { CloseIcon() }.at(718, 8)
       } else {
         HStack(spacing: 0) {
@@ -77,7 +80,7 @@ struct PanelHeader: View {
             tab(.hosted, "Hosted", model.hostedCount)
           }
         }
-        .at(32, 8)
+        .at(32 + room, 8)
         button("search", label: "Search", action: { model.startSearch() }) { MagnifierIcon() }.at(690, 8)
         button("menu", label: "Options", action: { model.perform(.more) }) { DotsIcon() }.at(716, 8)
       }
@@ -112,6 +115,45 @@ struct PanelHeader: View {
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
     .accessibilityAction { model.perform(.primary("tab:" + t.rawValue)) }
+  }
+}
+
+/// Close and minimize, as on every Mac window. The third stays gray, since the panel is one size.
+/// They're gray while you use another app, and show their signs under the pointer.
+struct WindowButtons: View {
+  let model: Model
+
+  var body: some View {
+    let near = model.hot?.hasPrefix("win:") == true
+    // Each fills its share of the row, so the signs don't flicker on the way across.
+    HStack(spacing: 0) {
+      button("win:close", "Close", .close, near: near, color: Palette.close, sign: Color(hex: 0x7a1510)) { p in
+        p.move(to: CGPoint(x: 4.6, y: 4.6)); p.addLine(to: CGPoint(x: 9.4, y: 9.4))
+        p.move(to: CGPoint(x: 9.4, y: 4.6)); p.addLine(to: CGPoint(x: 4.6, y: 9.4))
+      }
+      button("win:minimize", "Minimize", .minimize, near: near, color: Palette.minimize, sign: Color(hex: 0x8a5200)) { p in
+        p.move(to: CGPoint(x: 3.8, y: 7)); p.addLine(to: CGPoint(x: 10.2, y: 7))
+      }
+      dot(Palette.windowOff).frame(width: 23, height: 24).frameID("win:zoom").accessibilityHidden(true)
+    }
+  }
+
+  private func dot(_ color: Color) -> some View {
+    Circle().fill(color).overlay { Circle().strokeBorder(.black.opacity(0.1), lineWidth: 0.5) }.frame(width: 14, height: 14)
+  }
+
+  private func button(
+    _ id: String, _ label: String, _ command: Command, near: Bool, color: Color, sign: Color, draw: @escaping (inout Path) -> Void
+  ) -> some View {
+    dot(near || model.isKey ? color : Palette.windowOff)
+      .overlay { if near { Path { draw(&$0) }.stroke(sign, style: StrokeStyle(lineWidth: 1.4, lineCap: .round)) } }
+      .overlay { if model.down == id, model.hot == id { Circle().fill(.black.opacity(0.18)) } }
+      .frame(width: 23, height: 24)
+      .frameID(id)
+      .accessibilityElement()
+      .accessibilityLabel(label)
+      .accessibilityAddTraits(.isButton)
+      .accessibilityAction { model.perform(command) }
   }
 }
 

@@ -197,6 +197,7 @@ final class TestHooks: NSObject {
       controller.drag(.began, pointer: at)
       for i in 1...4 { controller.drag(.moved, pointer: CGPoint(x: at.x + (Double(a[1]) ?? 0) * Double(i) / 4, y: at.y + (Double(a[2]) ?? 0) * Double(i) / 4)) }
       controller.drag(.ended, pointer: at)
+    case "fromDock": panel.deminiaturize(nil)
     case "sendBack": controller.drag(.sentBack, pointer: .zero)
     case "becomeKey": controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     case "resign": controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
@@ -525,7 +526,7 @@ final class TestHooks: NSObject {
       "opened": controller.opened, "body": kind, "tiles": screen.tiles.map(json), "sides": screen.sides.map { ($0.open ? "● " : "") + $0.title }, "picked": screen.picked ?? "",
       "heading": screen.heading ?? "", "actions": screen.actions.map(\.rawValue), "progress": screen.progress ?? "",
       "question": model.popup.map { [$0.title, $0.text, $0.action] } ?? [], "copied": model.copied ?? "",
-      "moved": controller.isMoved, "level": controller.panel.wanted.rawValue, "isKeyModel": model.isKey,
+      "moved": controller.isMoved, "inDock": panel.isMiniaturized, "isOpenModel": model.isOpen, "level": controller.panel.wanted.rawValue, "isKeyModel": model.isKey,
       "work": Dictionary(screen.tiles.compactMap { t in t.work.map { (t.title, "\($0)") } }) { a, _ in a },
       "footer": screen.footer?.rawValue ?? "", "openCount": model.openCount, "ask": "\(model.ask)",
       "highlight": model.highlight ?? "", "hot": model.hot ?? "", "stale": model.staleUnderPointer,

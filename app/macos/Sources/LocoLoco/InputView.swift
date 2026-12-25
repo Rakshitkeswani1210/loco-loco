@@ -10,8 +10,8 @@ final class InputView: NSView, NSViewToolTipOwner {
   var onDrag: ((Drag) -> Void)?
   enum Drag { case began, moved, ended, sentBack }
   private var dragging = false
-  /// The target under the pointer at mouse down: `btn:…`, `log:…`, `act:…`, `row:…`.
-  private var pressed: String? { didSet { model.down = pressed?.hasPrefix("btn:") == true ? pressed : nil } }
+  /// The target under the pointer at mouse down: `btn:…`, `win:…`, `log:…`, `act:…`, `row:…`.
+  private var pressed: String? { didSet { model.down = pressed.flatMap { $0.hasPrefix("btn:") || $0.hasPrefix("win:") ? $0 : nil } } }
 
   init(model: Model) {
     self.model = model
@@ -106,6 +106,8 @@ final class InputView: NSView, NSViewToolTipOwner {
   private func activate(_ target: String) {
     if target == "search" { model.startSearch() }
     else if target == "searchClose" { model.endSearch() }
+    else if target == "win:close" { model.perform(.close) }
+    else if target == "win:minimize" { model.perform(.minimize) }
     else if target.hasPrefix("btn:"), let b = PanelButton(rawValue: String(target.dropFirst(4))) { model.perform(.button(b)) }
     else if target.hasPrefix("log:") { model.perform(.action(String(target.dropFirst(4)), .log)) }
     else if target.hasPrefix("act:") { act(String(target.dropFirst(4))) }
@@ -192,6 +194,7 @@ final class InputView: NSView, NSViewToolTipOwner {
     case (_, ","): model.perform(.settings)
     case (_, "q"): NSApp.terminate(nil)
     case (_, "w"): model.perform(.close)
+    case (_, "m"): model.perform(.minimize)
     default: return super.performKeyEquivalent(with: e)
     }
     return true

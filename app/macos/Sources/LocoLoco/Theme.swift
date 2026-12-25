@@ -85,6 +85,10 @@ enum Palette {
   static let ring = make(hex(0xe0e0e0), white(0.15))
   /// Something in the project is open.
   static let green = make(hex(0x28a745), hex(0x32c157))
+  /// The window's own buttons, in macOS's colors.
+  static let close = make(hex(0xff5f57), hex(0xff5f57))
+  static let minimize = make(hex(0xfebc2e), hex(0xfebc2e))
+  static let windowOff = make(hex(0xdadada), hex(0x4a4a4c), contrast: (hex(0xa8a8a8), hex(0x7c7c80)))
   /// The octopus's navy, around a button the arrow keys are on.
   static let focus = make(hex(0x16465a), hex(0xa9cbd6))
 }
