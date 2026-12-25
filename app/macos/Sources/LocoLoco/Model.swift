@@ -19,40 +19,19 @@ enum RowAction: String, Sendable {
     }
   }
 
-  /// Point sizes that give the mockup's symbol sizes: 11.5pt tall for restart and log, 9.5pt for stop.
-  var symbolSize: CGFloat { self == .stop ? 11.75 : 11 }
-
   var title: String {
     switch self {
     case .stop: "Stop"
     case .restart: "Restart"
     case .log: "Show log"
     case .force: "Force stop"
-    case .remove: "Remove from history"
+    case .remove: "Remove from history…"
     case .copy: "Copy link"
     }
   }
 }
 
-/// The project a row belongs to, drawn as a tinted label.
-struct ProjectTag: Equatable {
-  /// The folder that names the project. Nil for the Other group.
-  let root: String?
-  let name: String
-  /// An index into `Palette.tags`. Nil draws it grey.
-  let tint: Int?
-}
-
-/// Running servers from one project, under its label.
-struct ProjectGroup: Identifiable, Equatable {
-  let tag: ProjectTag
-  var rows: [Row]
-  var id: String { tag.root == nil ? "\u{0}other" : tag.name }
-  /// What hovering the label highlights. Other has none, since it isn't one project.
-  var headerID: String? { tag.root.map { "proj:" + $0 } }
-}
-
-/// One line in the panel.
+/// One server: running, or stopped and ready to start again.
 struct Row: Identifiable, Equatable {
   enum State: Equatable { case idle, stopping, starting, force, queued }
 
@@ -63,7 +42,6 @@ struct Row: Identifiable, Equatable {
   let ports: [UInt16]
   let name: String
   let folder: String
-  let project: ProjectTag?
   /// Start time while running, stop time once stopped.
   let time: Date
   let failure: String?
@@ -71,153 +49,25 @@ struct Row: Identifiable, Equatable {
   let entryID: UUID?
   let server: Server?
   let logPath: String?
-  /// In search results, the page title when that's what matched. Shown in place of the name.
-  var matchedTitle: String?
 
   var hasLog: Bool { logPath.map { FileManager.default.fileExists(atPath: $0) } ?? false }
   var canStop: Bool { group == .running && entryID != nil && server != nil && state == .idle }
   var canRestart: Bool { entryID != nil && state == .idle && (group == .stopped || server != nil) }
   var canRemove: Bool { group == .stopped && entryID != nil && state == .idle }
 
-  /// The buttons that take the place of the time on hover.
-  var actions: [RowAction] {
-    guard entryID != nil, state == .idle else { return [] }
-    switch group {
-    case .running: return server == nil ? [] : [.stop]
-    case .stopped: return failure != nil && hasLog ? [.log, .restart] : [.restart]
-    }
-  }
-
   var url: URL { URL(string: "http://localhost:\(port)")! }
 
-  var accessibilityLabel: String {
-    let status: String
-    switch state {
-    case .stopping: status = "stopping"
-    case .force: status = "not stopping, force stop available"
-    case .starting: status = "starting"
-    case .queued: status = "queued"
-    case .idle:
-      if let failure { status = "didn't start: \(failure)" }
-      else if group == .running { status = "running since \(TimeText.short(time))" }
-      else { status = "stopped \(TimeText.short(time))" }
-    }
-    let project = project.map { ", \($0.name)" } ?? ""
-    return "\(name)\(project), port \(port), \(status)"
-  }
-}
-
-/// Two or more stopped servers from one project, as one line that opens to list them.
-struct ProjectLine: Identifiable, Equatable {
-  let tag: ProjectTag
-  let count: Int
-  /// When the latest one stopped.
-  let time: Date
-  let open: Bool
-  /// Shown while open: the latest few, unless its More was chosen.
-  let rows: [Row]
-  var root: String { tag.root ?? "" }
-  var id: String { "line:" + root }
-  var moreID: String { "more:" + root }
-  var hidden: Int { open ? count - rows.count : 0 }
-}
-
-/// A line in Stopped: a server on its own, or a project's line.
-enum StoppedItem: Identifiable, Equatable {
-  case row(Row)
-  case line(ProjectLine)
-
-  var id: String {
-    switch self {
-    case .row(let r): r.id
-    case .line(let l): l.id
-    }
-  }
-}
-
-struct Rows: Equatable {
-  static let more = "more"
-
-  /// Newest first. When grouped, in group order.
-  var running: [Row] = []
-  /// Set when Group by project is on and some server has a project.
-  var groups: [ProjectGroup]?
-  /// Stopped, grouped by project, newest first. The 5 latest unless More was chosen.
-  var stoppedItems: [StoppedItem] = []
-  /// Every stopped row on show: servers on their own and the ones in open lines.
-  var stopped: [Row] = []
-  /// Every stopped server, including the ones under More.
-  var stoppedTotal = 0
-  /// How many Stopped lines aren't shown until More, and the servers in them.
-  var hiddenItems = 0
-  var hiddenServers = 0
-  /// Search results: Running and Stopped hold the matches as plain rows, and `hostedMatches` the links.
-  var isSearch = false
-  var hostedMatches: [HostedRow] = []
-
-  var hasMore: Bool { hiddenItems > 0 }
-  /// Top to bottom, as the arrow keys move.
-  var order: [String] {
-    var ids = running.map(\.id)
-    for item in stoppedItems {
-      switch item {
-      case .row(let r): ids.append(r.id)
-      case .line(let l):
-        ids.append(l.id)
-        ids += l.rows.map(\.id)
-        if l.hidden > 0 { ids.append(l.moreID) }
-      }
-    }
-    return ids + (hasMore ? [Rows.more] : []) + hostedMatches.map(\.id)
-  }
-  /// Open lines with another item after them, each ending in a gap.
-  var lineGaps: Int {
-    stoppedItems.dropLast().reduce(0) { n, item in
-      if case .line(let l) = item, l.open { return n + 1 }
-      return n
-    }
-  }
-  /// Rows under the Stopped header, for the panel's height.
-  var stoppedLines: Int {
-    stoppedItems.reduce(0) { n, item in
-      if case .line(let l) = item { return n + 1 + l.rows.count + (l.hidden > 0 ? 1 : 0) }
-      return n + 1
-    }
-  }
-
-  func line(_ id: String?) -> ProjectLine? {
-    for case .line(let l) in stoppedItems where l.id == id { return l }
-    return nil
-  }
-
-  func row(_ id: String?) -> Row? {
-    guard let id else { return nil }
-    return running.first { $0.id == id } ?? stopped.first { $0.id == id }
-  }
 }
 
 enum PanelTab: String { case local, hosted }
-
-/// One hosted link in the panel.
-struct HostedRow: Identifiable, Equatable {
-  let link: HostedLink
-  let tag: ProjectTag?
-  var id: String { "link:" + link.url }
-}
-
-/// Hosted links from one project, under its label. With Group by project off, one group with no header.
-struct HostedGroup: Identifiable, Equatable {
-  let tag: ProjectTag?
-  var rows: [HostedRow]
-  var id: String { tag.map { $0.root ?? "\u{0}other" } ?? "\u{0}all" }
-  var headerID: String? { tag?.root.map { "hproj:" + $0 } }
-}
 
 /// What the panel asks the controller to do.
 enum Command {
   case primary(String)
   case action(String, RowAction)
   case menu(String, CGPoint?)
+  /// A button on a screen, like Ask Copilot.
+  case button(PanelButton)
   case more
   case settings
   case close
@@ -251,17 +101,21 @@ final class Model {
     let since: Date
   }
 
+  /// Where links are copied. Test copies have their own, so they leave yours alone.
+  #if TEST_HOOKS
+  static let clipboard = NSPasteboard(name: NSPasteboard.Name("com.rakshit.lococheck"))
+  #else
+  static let clipboard = NSPasteboard.general
+  #endif
+
   // MARK: Settings
 
   private(set) var showCount: Bool
   private(set) var showAll: Bool
   /// How many days of stopped servers to keep.
   private(set) var historyDays: Int
-  private(set) var groupByProject: Bool
   /// Project names you chose, by project folder.
   private(set) var projectNames: [String: String]
-  /// Label colours by project name, given out in the order projects first appear.
-  private(set) var projectTints: [String: Int]
   /// Opens the panel in the middle of the screen from any app. Nil when turned off.
   private(set) var shortcut: Shortcut?
   private(set) var appearance: Appearance
@@ -269,7 +123,7 @@ final class Model {
   private(set) var transparent: Bool
   /// Read from macOS, which the user can change in System Settings too.
   private(set) var launchAtLogin = false
-  /// A card with a snapshot of the page beside the panel, on hover.
+  /// Takes pictures of pages. Off, they show an icon.
   private(set) var showPreviews: Bool
   private(set) var tab: PanelTab
 
@@ -285,20 +139,44 @@ final class Model {
   /// Servers waiting for a turn to start: at most `startLimit` start at once.
   private(set) var startQueue: [UUID] = []
   static let startLimit = 2
+  /// Pages Start all is bringing up. They don't open in the browser.
+  private(set) var startingAll: Set<UUID> = []
+  /// Pages stopped before they were up. They count as stopping until every process is gone.
+  private(set) var calledOff: Set<UUID> = []
+  /// The port each starting server was given, so two that start together never share one.
+  @ObservationIgnored private var startingPorts: [UUID: UInt16] = [:]
   /// A server Loco Loco started is stopped past this many processes or this much memory.
   static let brakeProcesses = 300
   static let brakeBytes: UInt64 = 6 << 30
   /// Hosted demos, hidden ones included.
   private(set) var hostedLinks: [HostedLink] = []
-  /// The link just copied, or project header, which shows a check for a moment.
+  /// The project picked on the left, by name. Nil is Open now, or All hosted.
+  private(set) var place: String? {
+    didSet { if place != oldValue { holdPages() } }
+  }
+  private(set) var hostedPlace: String?
+  /// The question on show, and where its box goes. Nil when there's none.
+  private(set) var question: Question?
+  @ObservationIgnored private(set) var questionAt = CGPoint.zero
+  /// The page whose link was just copied, for a moment.
   private(set) var copied: String?
-  var expanded = false
-  /// Stopped project lines opened or closed by hand, by project folder, until the app quits.
-  /// A line whose newest server didn't start opens by itself, so this flips it.
-  var toggledProjects: Set<String> = []
-  /// Project lines whose More was chosen: they list every stopped server.
-  var fullProjects: Set<String> = []
-  var scrolls = false
+  /// Where each page and project sat when it came on show. They keep their places while things start and stop,
+  /// so nothing moves away from under the pointer.
+  @ObservationIgnored private(set) var pageOrder: [String: Int] = [:]
+  @ObservationIgnored private(set) var sideOrder: [String: Int] = [:]
+  /// Set while search results are narrowed to one project.
+  private(set) var searchPlace: String?
+  /// Where a question to Copilot stands.
+  private(set) var ask = Ask.none
+  @ObservationIgnored var asking: AskProcess?
+  /// Copilot may be sent page names, projects and dates. Asked once.
+  private(set) var askAllowed: Bool
+  /// Pages to show in the browser once they have loaded. They spin until then.
+  private(set) var opening: Set<UUID> = []
+  /// Opens a loaded page in the browser. Set by the controller.
+  @ObservationIgnored var onLoaded: ((URL) -> Void)?
+  /// Whether each folder is there, looked up once each time the panel opens.
+  @ObservationIgnored private var folderCache: [String: Bool] = [:]
   /// The search field is open, in place of the tabs.
   private(set) var searching = false
   /// What's typed in it.
@@ -312,40 +190,42 @@ final class Model {
 
   // MARK: Pointer and keyboard
 
-  var highlight: String? {
-    didSet { if highlight != oldValue { updatePreview() } }
-  }
-  /// The row whose preview card shows beside the panel.
-  var preview: String? {
-    didSet { if preview != oldValue, preview != nil { queueSnapshots() } }
-  }
-  /// The button under the pointer: `btn:<row>:<action>` or `menu`.
+  /// The page or project under the pointer or picked with the arrow keys.
+  var highlight: String?
+  /// The button under the pointer: `btn:<name>`, `log:<page>`, `act:<page>` for the one on its picture, `menu` or `search`.
   var hot: String?
-  /// The row whose context menu is open. It stays highlighted and hides its buttons.
-  var menuRow: String? {
-    didSet { if menuRow != nil { preview = nil } }
-  }
-  var moreMenuOpen = false {
-    didSet { if moreMenuOpen { preview = nil } }
-  }
+  /// The button held down.
+  var down: String?
+  /// The page or project whose menu is open. It stays highlighted.
+  var menuRow: String?
+  var moreMenuOpen = false
 
   @ObservationIgnored var frames: [String: CGRect] = [:]
   @ObservationIgnored var pointer: CGPoint?
   /// A different row slid under a still pointer. Hover and clicks wait until the pointer moves.
   @ObservationIgnored var staleUnderPointer = false
-  @ObservationIgnored var keyboardDriven = false
+  var keyboardDriven = false
   @ObservationIgnored var perform: (Command) -> Void = { _ in }
   @ObservationIgnored var onFrames: (() -> Void)?
 
   @ObservationIgnored var isOpen = false {
     didSet {
       guard isOpen != oldValue else { return }
-      if isOpen { scanNow(); recheckLinks() } else { schedule() }
+      folderCache = [:]
+      if isOpen { holdOrder(); orderIsOld = true; scanNow(); recheckLinks() } else { schedule(); SnapshotImages.forget() }
     }
   }
 
+  /// The panel has the keyboard. Open without it, as when it was moved and left there, it looks around less often.
+  @ObservationIgnored var isKey = false {
+    didSet {
+      guard isKey != oldValue, isOpen else { return }
+      if isKey { scanNow(); recheckLinks() } else { holdOrder() }
+    }
+  }
+  /// The panel opened on what the last scan saw, so the order is taken again after the next one.
+  @ObservationIgnored private var orderIsOld = false
   @ObservationIgnored private var timer: Timer?
-  @ObservationIgnored private var previewTimer: Timer?
   @ObservationIgnored private var lastLinkWalk = Date.distantPast
   @ObservationIgnored private var walkingLinks = false
   /// The newest change in Rayfin's logs: seen, and the one a walk has answered. It walks once the logs go quiet.
@@ -403,16 +283,15 @@ final class Model {
   init() {
     let d = UserDefaults.standard
     d.register(defaults: [
-      "showCount": true, "showAll": false, "historyDays": 30, "groupByProject": false, "shortcut": Shortcut.standard.storage,
+      "showCount": true, "showAll": false, "historyDays": 30, "shortcut": Shortcut.standard.storage,
       "appearance": Appearance.system.rawValue, "transparent": false, "showPreviews": true,
       "panelTab": PanelTab.local.rawValue,
     ])
     showCount = d.bool(forKey: "showCount")
     showAll = d.bool(forKey: "showAll")
     historyDays = d.integer(forKey: "historyDays")
-    groupByProject = d.bool(forKey: "groupByProject")
     projectNames = d.dictionary(forKey: "projectNames") as? [String: String] ?? [:]
-    projectTints = d.dictionary(forKey: "projectTints") as? [String: Int] ?? [:]
+    askAllowed = d.bool(forKey: "askAllowed")
     shortcut = Shortcut(storage: d.string(forKey: "shortcut") ?? "")
     appearance = Appearance(rawValue: d.string(forKey: "appearance") ?? "") ?? .system
     transparent = d.bool(forKey: "transparent")
@@ -426,120 +305,60 @@ final class Model {
 
   // MARK: Rows
 
-  var rows: Rows {
-    var out = Rows()
+  /// Servers that run, start or wait for a turn. Newest first.
+  var running: [Row] {
+    var out: [Row] = []
     var shown = Set<UUID>()
     let only = onlyPorts
     for s in servers where only?.contains(s.port) ?? true {
-      if s.isDevServer, let id = links[s.root], let e = history[id] {
-        shown.insert(id)
-        out.running.append(Row(
-          id: id.uuidString, group: .running, port: s.port, ports: s.ports, name: e.name, folder: e.projectDir,
-          project: tag(e.projectRoot), time: e.startedAt, failure: nil, state: state(id), entryID: id, server: s, logPath: e.logPath))
-      } else if showAll, !s.isDevServer {
-        out.running.append(Row(
-          id: "app-\(s.root.pid)-\(s.root.startMicros)", group: .running, port: s.port, ports: s.ports, name: s.name,
-          folder: s.projectDir, project: nil, time: s.startedAt, failure: nil, state: .idle, entryID: nil, server: s, logPath: nil))
-      }
-    }
-    // Starting, not listening yet: shown in Running with a spinner.
-    for (id, b) in busy where !shown.contains(id) {
-      guard case let .starting(_, since) = b, let e = history[id], only?.contains(e.port) ?? true else { continue }
-      out.running.append(Row(
-        id: id.uuidString, group: .running, port: e.port, ports: e.ports, name: e.name, folder: e.projectDir,
-        project: tag(e.projectRoot), time: since, failure: nil, state: .starting, entryID: id, server: nil, logPath: e.logPath))
+      guard s.isDevServer, let id = links[s.root], let e = history[id] else { continue }
       shown.insert(id)
+      out.append(Row(
+        id: id.uuidString, group: .running, port: s.port, ports: s.ports, name: e.name, folder: e.projectDir,
+        time: e.startedAt, failure: nil, state: state(id), entryID: id, server: s, logPath: e.logPath))
     }
-    // Waiting for a server it needs: in Running, in the order they'll start.
-    for c in chains {
-      for (i, id) in c.ids.enumerated() where !shown.contains(id) {
-        guard let e = history[id], only?.contains(e.port) ?? true else { continue }
-        shown.insert(id)
-        out.running.append(Row(
-          id: id.uuidString, group: .running, port: e.port, ports: e.ports, name: e.name, folder: e.projectDir,
-          project: tag(e.projectRoot), time: c.since - Double(i) / 1000, failure: nil, state: .queued, entryID: id, server: nil, logPath: e.logPath))
-      }
-    }
-    // Waiting for a turn to start.
-    let queueTime = Date()
-    for (i, id) in startQueue.enumerated() where !shown.contains(id) {
-      guard let e = history[id], only?.contains(e.port) ?? true else { continue }
+    func add(_ id: UUID, _ state: Row.State, since: Date) {
+      guard !shown.contains(id), let e = history[id], only?.contains(e.port) ?? true else { return }
       shown.insert(id)
-      out.running.append(Row(
+      out.append(Row(
         id: id.uuidString, group: .running, port: e.port, ports: e.ports, name: e.name, folder: e.projectDir,
-        project: tag(e.projectRoot), time: queueTime - Double(i + 1) / 1000, failure: nil, state: .queued, entryID: id, server: nil, logPath: e.logPath))
+        time: since, failure: nil, state: state, entryID: id, server: nil, logPath: e.logPath))
     }
-    out.running.sort { ($1.time, $0.port, $0.id) < ($0.time, $1.port, $1.id) }
-    let words = searching ? Search.words(query) : []
-    if groupByProject, words.isEmpty { group(&out) }
-
-    let stopped = history.stopped.filter { !shown.contains($0.id) && busy[$0.id] == nil && (only?.contains($0.port) ?? true) }
-    out.stoppedTotal = stopped.count
-    func row(_ e: HistoryEntry) -> Row {
-      Row(id: e.id.uuidString, group: .stopped, port: e.port, ports: e.ports, name: e.name, folder: e.projectDir,
-          project: tag(e.projectRoot), time: e.stoppedAt ?? e.lastSeenAt, failure: e.failure, state: .idle, entryID: e.id, server: nil, logPath: e.logPath)
+    // Starting, not listening yet. Then the ones waiting for a server they need, and for a turn to start.
+    for (id, b) in busy {
+      if case let .starting(_, since) = b { add(id, .starting, since: since) }
+      if case let .stopping(_, since, _) = b, calledOff.contains(id) { add(id, .stopping, since: since) }
     }
-    if !words.isEmpty {
-      search(&out, stopped: stopped.map(row), words: words)
-      return out
-    }
-    // One line per project with two or more, where its newest one would be. A server with no project stays a row.
-    var byProject: [String: [HistoryEntry]] = [:]
-    for e in stopped { if let root = e.projectRoot { byProject[root, default: []].append(e) } }
-    var items: [StoppedItem] = []
-    var placed = Set<String>()
-    for e in stopped {
-      guard let root = e.projectRoot, let members = byProject[root], members.count > 1 else { items.append(.row(row(e))); continue }
-      guard placed.insert(root).inserted, let tag = tag(root) else { continue }
-      let open = (members[0].failure != nil) != toggledProjects.contains(root)
-      // A More that would hide a single server takes that server's height, so show it instead.
-      let limit = fullProjects.contains(root) || members.count <= Metrics.shownStopped + 1 ? members.count : Metrics.shownStopped
-      items.append(.line(ProjectLine(
-        tag: tag, count: members.count, time: members[0].stoppedAt ?? members[0].lastSeenAt, open: open,
-        rows: open ? members.prefix(limit).map(row) : [])))
-    }
-    let limit = expanded || items.count <= Metrics.shownStopped + 1 ? items.count : Metrics.shownStopped
-    out.stoppedItems = Array(items.prefix(limit))
-    out.hiddenItems = items.count - limit
-    out.hiddenServers = items.dropFirst(limit).reduce(0) { n, item in
-      if case .line(let l) = item { return n + l.count }
-      return n + 1
-    }
-    for item in out.stoppedItems {
-      switch item {
-      case .row(let r): out.stopped.append(r)
-      case .line(let l): out.stopped += l.rows
-      }
-    }
-    return out
+    for c in chains { for id in c.ids { add(id, .queued, since: c.since) } }
+    for id in startQueue { add(id, .queued, since: Date()) }
+    return out.sorted { ($1.time, $0.port, $0.id) < ($0.time, $1.port, $1.id) }
   }
 
-  /// Running rows by project, the project with the newest server first. Servers with no project go last, under Other.
-  private func group(_ out: inout Rows) {
-    var groups: [ProjectGroup] = []
-    var other: [Row] = []
-    for r in out.running {
-      guard let p = r.project else { other.append(r); continue }
-      if let i = groups.firstIndex(where: { $0.tag.name == p.name }) { groups[i].rows.append(r) }
-      else { groups.append(ProjectGroup(tag: p, rows: [r])) }
+  /// Apps and macOS services, for the setting that shows them.
+  var appRows: [Row] {
+    guard showAll else { return [] }
+    return servers.filter { !$0.isDevServer && (onlyPorts?.contains($0.port) ?? true) }.map { s in
+      Row(id: "app-\(s.root.pid)-\(s.root.startMicros)", group: .running, port: s.port, ports: s.ports, name: s.name,
+          folder: s.projectDir, time: s.startedAt, failure: nil, state: .idle, entryID: nil, server: s, logPath: nil)
     }
-    guard !groups.isEmpty else { return }
-    if !other.isEmpty { groups.append(ProjectGroup(tag: ProjectTag(root: nil, name: "Other", tint: nil), rows: other)) }
-    out.groups = groups
-    out.running = groups.flatMap(\.rows)
+  }
+
+  /// A stopped server as a row.
+  func stoppedRow(_ e: HistoryEntry) -> Row {
+    Row(id: e.id.uuidString, group: .stopped, port: e.port, ports: e.ports, name: e.name, folder: e.projectDir,
+        time: e.stoppedAt ?? e.lastSeenAt, failure: e.failure, state: .idle, entryID: e.id, server: nil, logPath: e.logPath)
+  }
+
+  func folderExists(_ path: String) -> Bool {
+    if let hit = folderCache[path] { return hit }
+    let there = isFolder(path)
+    folderCache[path] = there
+    return there
   }
 
   // MARK: Projects
 
   func projectName(_ root: String) -> String { projectNames[root] ?? Naming.projectName(root) }
-
-  private func tag(_ root: String?) -> ProjectTag? {
-    guard let root else { return nil }
-    let name = projectName(root)
-    // Before a colour is given out, a stable one from the name.
-    let tint = projectTints[name] ?? name.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff } % Palette.tags.count
-    return ProjectTag(root: root, name: name, tint: tint)
-  }
 
   /// Finds the project of entries that don't have one yet, such as ones saved before labels existed.
   private func fillProjectRoots() -> Bool {
@@ -557,38 +376,13 @@ final class Model {
     return changed
   }
 
-  /// Gives each new project the colour fewest projects have, oldest project first.
-  private func assignTints() {
-    var names: [String] = []
-    for e in history.entries.sorted(by: { $0.startedAt < $1.startedAt }) {
-      if let root = e.projectRoot, case let n = projectName(root), !names.contains(n) { names.append(n) }
-    }
-    let missing = names.filter { projectTints[$0] == nil }
-    guard !missing.isEmpty else { return }
-    var used = Array(repeating: 0, count: Palette.tags.count)
-    for n in names { if let t = projectTints[n] { used[t % used.count] += 1 } }
-    var tints = projectTints
-    for n in missing {
-      let t = used.indices.min { used[$0] < used[$1] }!
-      tints[n] = t
-      used[t] += 1
-    }
-    projectTints = tints
-    UserDefaults.standard.set(tints, forKey: "projectTints")
-  }
-
   /// Names every server in the project's folder. An empty name, or the folder's own, goes back to the folder's.
-  /// Two folders given one name share a group, and a new name keeps the old one's colour.
+  /// Two folders given one name share a place in the list.
   func renameProject(root: String, to newName: String) {
-    let old = projectName(root)
     let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
     projectNames[root] = name.isEmpty || name == Naming.projectName(root) ? nil : name
     UserDefaults.standard.set(projectNames, forKey: "projectNames")
-    let new = projectName(root)
-    if new != old, projectTints[new] == nil, let t = projectTints[old] {
-      projectTints[new] = t
-      UserDefaults.standard.set(projectTints, forKey: "projectTints")
-    }
+    place = place == nil ? nil : projectName(root)
   }
 
   private func state(_ id: UUID) -> Row.State {
@@ -599,114 +393,105 @@ final class Model {
     }
   }
 
-  var stoppable: [UUID] { rows.running.filter(\.canStop).compactMap(\.entryID) }
-
   // MARK: Search
 
   /// Words typed in the open field. Empty until there's something to look for, and the tab's own list shows.
   var isSearching: Bool { searching && !Search.words(query).isEmpty }
 
-  /// Fills `out` with what matches, best first and newest first within that. Open lines don't apply: every match is a row.
-  private func search(_ out: inout Rows, stopped: [Row], words: [String]) {
-    func ranked<T>(_ items: [T], _ fields: (T) -> Search.Fields) -> [(item: T, match: Search.Match)] {
-      let found = items.enumerated().compactMap { i, item in
-        Search.match(fields(item), words: words).map { (i, item, $0) }
-      }
-      return found.sorted { ($0.2.rank, $0.0) < ($1.2.rank, $1.0) }.map { ($0.1, $0.2) }
-    }
-    func matches(_ rows: [Row]) -> [Row] {
-      ranked(rows, fields(of:)).map { found in
-        var r = found.item
-        if found.match.showsTitle { r.matchedTitle = r.entryID.flatMap { history[$0]?.title } }
-        return r
-      }
-    }
-    out.isSearch = true
-    out.running = matches(out.running)
-    out.stopped = matches(stopped)
-    out.stoppedItems = out.stopped.map(StoppedItem.row)
-    out.stoppedTotal = out.stopped.count
-    let links = hosted.flatMap(\.rows).sorted { ($0.link.deployedAt ?? .distantPast) > ($1.link.deployedAt ?? .distantPast) }
-    out.hostedMatches = ranked(links) { r in
-      Search.Fields(name: r.link.title, project: r.tag?.name, folder: shortened(r.link.folder ?? ""), command: r.link.url)
-    }.map(\.item)
-  }
-
-  private func fields(of r: Row) -> Search.Fields {
-    let e = r.entryID.flatMap { history[$0] }
-    return Search.Fields(
-      name: r.name, ports: r.ports, project: r.project?.name, folder: shortened(r.folder),
-      command: shortened(e?.command ?? r.server?.command ?? ""), title: e?.title)
-  }
-
   /// Without the home folder, or your user name would match every server.
-  private func shortened(_ path: String) -> String { path.replacingOccurrences(of: projectHome, with: "~") }
+  func shortened(_ path: String) -> String { path.replacingOccurrences(of: projectHome, with: "~") }
 
   /// Opens the field. `text` is the key that started it, when typing did.
   func startSearch(_ text: String = "") {
     searching = true
-    preview = nil
+    highlight = nil
+    question = nil
     setQuery(text)
   }
 
-  /// The best match is selected, so Return acts on it.
   func setQuery(_ text: String) {
-    guard text != query || highlight == nil else { return }
+    guard text != query else { return }
     query = text
-    keyboardDriven = true
+    question = nil
+    searchPlace = nil
+    stopAsking()
     hot = nil
-    highlight = isSearching ? rows.order.first : nil
+    highlight = nil
   }
 
   func endSearch() {
+    question = nil
     searching = false
     query = ""
+    searchPlace = nil
+    stopAsking()
     highlight = nil
     hot = nil
     restoreKeys?()
   }
 
-  /// Opens or closes a project's line in Stopped.
-  func toggleProject(_ root: String) {
-    if toggledProjects.contains(root) { toggledProjects.remove(root) } else { toggledProjects.insert(root) }
+  /// Shows a project's pages, or with nil the first place: Open now, or All hosted. With results on show, it narrows them.
+  func pick(_ project: String?) {
+    highlight = nil
+    question = nil
+    if isSearching, case .none = ask, screen.isResults {
+      searchPlace = searchPlace == project ? nil : project
+      return
+    }
+    if searching { endSearch() }
+    if tab == .hosted { hostedPlace = project } else { place = project }
   }
 
-  /// Stops every running server in a project.
-  func stopProject(_ root: String) {
-    for r in rows.running where r.project?.root == root && r.canStop { if let id = r.entryID { stop(id) } }
+  func place(_ project: String?) { place = project }
+  func hostedPlace(_ project: String?) { hostedPlace = project }
+
+  // MARK: Questions
+
+  func ask(_ q: Question, at point: CGPoint) {
+    questionAt = point
+    question = q
+    highlight = nil
+    hot = nil
   }
 
-  /// Stopped servers in a project, newest first.
-  func stoppedInProject(_ root: String) -> [UUID] {
-    history.stopped.filter { $0.projectRoot == root && busy[$0.id] == nil && !queued.contains($0.id) }.map(\.id)
+  func dismissQuestion() {
+    question = nil
+    highlight = nil
+    hot = nil
   }
 
-  /// Restarts every stopped server in a project, each after the ones it needs.
-  func restartProject(_ root: String) {
-    for id in stoppedInProject(root).reversed() { startWithNeeds(id) }
+  // MARK: Order
+
+  /// Places as they are now. Called when the panel opens, and when it stays open and you go to another window.
+  func holdOrder() {
+    folderCache = [:]
+    sideOrder = Dictionary(projectsNow.enumerated().map { ($1, $0) }) { a, _ in a }
+    holdPages()
+  }
+
+  private func holdPages() {
+    pageOrder = [:]
+    guard let place else { return }
+    pageOrder = Dictionary(pages(in: place).enumerated().map { ($1.id, $0) }) { a, _ in a }
   }
 
   private var snapshotIDs: Set<UUID> { Set(history.entries.map(\.id)).union(hostedLinks.map(\.id)) }
 
   // MARK: Hosted
 
-  var hosted: [HostedGroup] {
-    let shown = hostedLinks.filter { $0.hidden != true }.sorted {
-      ($0.deployedAt ?? .distantPast, $1.title) > ($1.deployedAt ?? .distantPast, $0.title)
+  /// Newest deploy first.
+  var hosted: [HostedLink] {
+    hostedLinks.filter { $0.hidden != true }.sorted { ($0.deployedAt ?? .distantPast, $1.title) > ($1.deployedAt ?? .distantPast, $0.title) }
+  }
+
+  func hostedProject(_ l: HostedLink) -> String {
+    guard let folder = l.folder else { return Pages.noProject }
+    let root: String?
+    if let cached = rootCache[folder] { root = cached } else {
+      root = Naming.projectRoot(dir: folder, home: projectHome)
+      rootCache[folder] = root
     }
-    func root(_ l: HostedLink) -> String? { l.folder.flatMap { Naming.projectRoot(dir: $0, home: projectHome) } }
-    guard groupByProject else {
-      return shown.isEmpty ? [] : [HostedGroup(tag: nil, rows: shown.map { HostedRow(link: $0, tag: tag(root($0))) })]
-    }
-    var groups: [HostedGroup] = []
-    var other: [HostedRow] = []
-    for l in shown {
-      guard let t = tag(root(l)) else { other.append(HostedRow(link: l, tag: nil)); continue }
-      if let i = groups.firstIndex(where: { $0.tag?.name == t.name }) { groups[i].rows.append(HostedRow(link: l, tag: t)) }
-      else { groups.append(HostedGroup(tag: t, rows: [HostedRow(link: l, tag: t)])) }
-    }
-    if !other.isEmpty { groups.append(HostedGroup(tag: ProjectTag(root: nil, name: "Other", tint: nil), rows: other)) }
-    return groups
+    return root.map(projectName) ?? Pages.noProject
   }
 
   var hostedCount: Int { hostedLinks.filter { $0.hidden != true }.count }
@@ -718,10 +503,17 @@ final class Model {
 
   func setTab(_ t: PanelTab) {
     guard t != tab else { return }
+    question = nil
     tab = t
     highlight = nil
     hot = nil
     UserDefaults.standard.set(t.rawValue, forKey: "panelTab")
+  }
+
+  func setAsk(_ a: Ask) { if ask != a { ask = a } }
+  func allowAsking() {
+    askAllowed = true
+    UserDefaults.standard.set(true, forKey: "askAllowed")
   }
 
   private func saveLinks() { try? Hosted.save(hostedLinks, to: linksURL) }
@@ -800,9 +592,18 @@ final class Model {
     saveLinks()
   }
 
+  /// Shows "Copied" on a page for a moment.
+  func showCopied(_ id: String) {
+    copied = id
+    Task { [weak self] in
+      try? await Task.sleep(for: .seconds(1.5))
+      if self?.copied == id { self?.copied = nil }
+    }
+  }
+
   /// Plain links. With `named`, also as hyperlinks, which is what Teams and Outlook paste.
-  func copy(_ items: [HostedLink], named: Bool = false, mark: String? = nil) {
-    let board = NSPasteboard.general
+  func copy(_ items: [HostedLink], named: Bool = false) {
+    let board = Self.clipboard
     board.clearContents()
     if named || items.count > 1 {
       func escape(_ s: String) -> String {
@@ -815,15 +616,6 @@ final class Model {
     } else if let url = items.first?.url {
       board.setString(url, forType: .string)
     }
-    guard let mark else { return }
-    copied = mark
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-      if self?.copied == mark { self?.copied = nil }
-    }
-  }
-
-  func linksInProject(_ root: String) -> [HostedLink] {
-    hosted.first { $0.tag?.root == root }?.rows.map(\.link) ?? []
   }
 
   /// The local server behind a link: one in its folder, else on a port from its rayfin.yml. Running ones first.
@@ -849,112 +641,6 @@ final class Model {
   }
 
   // MARK: Needs
-
-  /// What a server needs, as the panel shows it: port, name if known, and whether something listens there.
-  struct Need: Equatable, Identifiable {
-    let port: UInt16
-    let name: String?
-    let running: Bool
-    var id: UInt16 { port }
-  }
-
-  /// What it calls itself, for the Needs menu.
-  func directNeeds(of id: UUID) -> [Need] {
-    guard let e = history[id] else { return [] }
-    return e.neededPorts.map { p in Need(port: p, name: entry(forPort: p, near: e)?.name, running: listening(p)) }
-  }
-
-  /// Everything down the chain: what it needs, then what those need, each once.
-  func needs(of id: UUID) -> [Need] {
-    guard let first = history[id] else { return [] }
-    var out: [Need] = []
-    var seen = Set(first.ports)
-    var queue: [(port: UInt16, near: HistoryEntry)] = first.neededPorts.map { ($0, first) }
-    while !queue.isEmpty {
-      let (p, near) = queue.removeFirst()
-      guard seen.insert(p).inserted else { continue }
-      let e = entry(forPort: p, near: near)
-      out.append(Need(port: p, name: e?.name, running: listening(p)))
-      if let e { queue += e.neededPorts.map { ($0, e) } }
-    }
-    return out
-  }
-
-  /// The servers that need this one, running first.
-  func neededBy(_ id: UUID) -> [Need] {
-    guard let e = history[id] else { return [] }
-    var seen = Set<UInt16>()
-    let users = history.entries
-      .filter { $0.id != id && $0.neededPorts.contains(e.port) }
-      .sorted { ($0.isRunning ? 0 : 1, $1.lastSeenAt) < ($1.isRunning ? 0 : 1, $0.lastSeenAt) }
-    return users.compactMap { u in seen.insert(u.port).inserted ? Need(port: u.port, name: u.name, running: u.isRunning) : nil }
-  }
-
-  /// The stopped servers a restart would start first, as ports.
-  func stoppedNeeds(of id: UUID) -> [UInt16] {
-    needOrder(id).dropLast().compactMap { history[$0]?.port }
-  }
-
-  /// The help tag on a button: what Restart will start with it, or how many a project's button acts on.
-  func buttonTip(_ button: String) -> String {
-    guard let colon = button.lastIndex(of: ":"), let action = RowAction(rawValue: String(button[button.index(after: colon)...])) else { return "" }
-    let id = String(button.dropFirst(4)[..<colon])
-    if id.hasPrefix("proj:") {
-      let root = String(id.dropFirst(5))
-      let n = rows.running.filter { $0.project?.root == root && $0.canStop }.count
-      return "Stop \(n) in \(projectName(root))"
-    }
-    if id.hasPrefix("line:") {
-      let root = String(id.dropFirst(5))
-      return "Restart \(stoppedInProject(root).count) in \(projectName(root))"
-    }
-    if id.hasPrefix("hproj:") {
-      let root = String(id.dropFirst(6))
-      return "Copy \(linksInProject(root).count) links in \(projectName(root))"
-    }
-    guard action == .restart, let row = rows.row(id), row.group == .stopped, let e = row.entryID else { return action.title }
-    let first = stoppedNeeds(of: e)
-    guard !first.isEmpty else { return action.title }
-    let ports = first.map(String.init)
-    let list = ports.count == 1 ? ports[0] : ports.dropLast().joined(separator: ", ") + " and " + ports.last!
-    return "Restart with \(list)"
-  }
-
-  /// What VoiceOver adds to a row: the page's title and what it needs.
-  func accessibilityDetail(_ row: Row) -> String {
-    guard let e = row.entryID.flatMap({ history[$0] }) else { return "" }
-    var parts: [String] = []
-    if let t = e.title { parts.append(t) }
-    let needs = e.neededPorts.map(String.init)
-    if !needs.isEmpty { parts.append("needs " + needs.joined(separator: ", ")) }
-    return parts.joined(separator: ", ")
-  }
-
-  /// Ticks or unticks a port in a server's Needs menu.
-  func toggleNeed(_ id: UUID, port: UInt16) {
-    guard var e = history[id] else { return }
-    var added = Set(e.needsAdded ?? []), removed = Set(e.needsRemoved ?? [])
-    if e.neededPorts.contains(port) {
-      if added.contains(port) { added.remove(port) } else { removed.insert(port) }
-    } else {
-      if removed.contains(port) { removed.remove(port) } else { added.insert(port) }
-    }
-    e.needsAdded = added.isEmpty ? nil : added.sorted()
-    e.needsRemoved = removed.isEmpty ? nil : removed.sorted()
-    history[id] = e
-    save()
-  }
-
-  /// Other servers in the same project, one per port, for the Needs menu.
-  func projectNeighbours(of id: UUID) -> [Need] {
-    guard let e = history[id], let root = e.projectRoot else { return [] }
-    var seen = Set(e.ports)
-    return history.entries
-      .filter { $0.projectRoot == root && $0.id != id }
-      .sorted { $0.lastSeenAt > $1.lastSeenAt }
-      .compactMap { n in seen.insert(n.port).inserted ? Need(port: n.port, name: n.name, running: listening(n.port)) : nil }
-      .sorted { $0.port < $1.port }
-  }
 
   private func listening(_ port: UInt16) -> Bool { servers.contains { $0.ports.contains(port) } }
 
@@ -998,11 +684,6 @@ final class Model {
     UserDefaults.standard.set(on, forKey: "showAll")
   }
 
-  func setGroupByProject(_ on: Bool) {
-    groupByProject = on
-    UserDefaults.standard.set(on, forKey: "groupByProject")
-  }
-
   /// Saves an empty string for none, so the ⌃⌥L default doesn't come back.
   func setShortcut(_ s: Shortcut?) {
     shortcut = s
@@ -1022,7 +703,7 @@ final class Model {
   func setShowPreviews(_ on: Bool) {
     showPreviews = on
     UserDefaults.standard.set(on, forKey: "showPreviews")
-    if on { queueSnapshots() } else { preview = nil }
+    if on { queueSnapshots() }
   }
 
   func refreshLaunchAtLogin() {
@@ -1045,23 +726,16 @@ final class Model {
 
   func clearHistory() {
     history.clearStopped(keeping: Set(busy.keys).union(queued))
-    expanded = false
     save()
     Snapshotter.clean(keeping: snapshotIDs)
   }
 
-  /// Forgets one stopped server, so it can't be restarted from here. Its log stays, as with Clear history.
-  /// From the keyboard, the highlight moves to the stopped row that takes its place, never to a running one.
-  func remove(_ id: UUID) {
-    let before = rows.stopped.map(\.id)
-    guard busy[id] == nil, history.removeStopped(id) else { return }
+  /// Forgets a stopped page and its copies, so it can't be opened from here. Their logs stay, as with Clear history.
+  func remove(_ ids: [UUID]) {
+    let gone = ids.filter { busy[$0] == nil && history.removeStopped($0) }
+    guard !gone.isEmpty else { return }
     Snapshotter.clean(keeping: snapshotIDs)
-    if history.stopped.isEmpty { expanded = false }
-    if keyboardDriven, highlight == id.uuidString {
-      let after = rows.stopped.map(\.id)
-      let i = before.firstIndex(of: id.uuidString) ?? 0
-      highlight = after.isEmpty ? nil : after[min(i, after.count - 1)]
-    }
+    if let h = highlight, gone.contains(where: { $0.uuidString == h }) { highlight = nil }
     save()
   }
 
@@ -1096,6 +770,7 @@ final class Model {
   private func finish(_ found: [Server]) {
     scanning = false
     apply(found)
+    if orderIsOld { orderIsOld = false; if isOpen { holdOrder() } }
     if rescan {
       rescan = false
       scanNow()
@@ -1104,11 +779,11 @@ final class Model {
     }
   }
 
-  /// Quick while something is stopping or starting, every 2 seconds while the panel is open, else every 10.
+  /// Quick while something is stopping or starting, every 2 seconds while the panel is in use, 5 while it's only open, else 10.
   private func schedule() {
     timer?.invalidate()
     guard !scanning else { return }
-    let interval: TimeInterval = !busy.isEmpty || !chains.isEmpty ? 0.3 : isOpen ? 2 : 10
+    let interval: TimeInterval = !busy.isEmpty || !chains.isEmpty ? 0.3 : !isOpen ? 10 : isKey ? 2 : 5
     let t = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated { self?.scanNow() }
     }
@@ -1126,7 +801,6 @@ final class Model {
     if renameServedFolders() { changed = true }
     if fillProjectRoots() { changed = true }
     if fillNeeds() { changed = true }
-    assignTints()
     let up = Set(result.links.values)
     for id in up where cameUp[id] == nil { cameUp[id] = firstScan ? history[id]?.startedAt ?? now : now }
     for id in cameUp.keys where !up.contains(id) { cameUp[id] = nil }
@@ -1135,13 +809,17 @@ final class Model {
     let linked = Set(result.links.values)
     for (id, b) in busy {
       switch b {
-      case let .stopping(_, since, thenStart):
-        if !linked.contains(id) {
+      case let .stopping(procs, since, thenStart):
+        if calledOff.contains(id), !linked.contains(id), !Launcher.alive(procs).isEmpty, now.timeIntervalSince(since) < 8 {
+          // It isn't listening, but it would be soon if it were left to run.
+          if now.timeIntervalSince(since) >= 4 { Launcher.signal(procs, SIGKILL) }
+        } else if !linked.contains(id) {
           busy[id] = nil
+          calledOff.remove(id)
           forced.remove(id)
           if let reason = braked.removeValue(forKey: id) { fail(id, reason); changed = true }
-          // Its launchd job, if this or an earlier session started it there. Done before a restart reuses the name.
-          Launcher.remove(job: Launcher.jobPrefix + id.uuidString)
+          // An earlier version may have run it as a launchd job.
+          Launcher.removeJob(of: id)
           if thenStart { startWithNeeds(id) }
         } else if braked[id] != nil, now.timeIntervalSince(since) >= 3 {
           forceStop(id)
@@ -1152,6 +830,7 @@ final class Model {
         if linked.contains(id) {
           busy[id] = nil
           changed = true
+          if opening.contains(id) { showWhenLoaded(id) }
         } else if now.timeIntervalSince(since) >= 60 {
           // Everything it started, including children in their own process groups.
           if let info = Proc.info(pid) { Launcher.signal(Scanner.tree(of: ProcRef(pid: pid, startMicros: info.startMicros)), SIGTERM) }
@@ -1159,10 +838,14 @@ final class Model {
         }
       }
     }
+    startingPorts = startingPorts.filter { id, _ in if case .starting? = busy[id] { true } else { false } }
     brake(found, links: result.links, now: now)
     for id in startedHere.keys where busy[id] == nil && !linked.contains(id) { startedHere[id] = nil }
     drainStarts()
     advanceChains()
+    let coming = startingAll.filter { busy[$0] != nil || queued.contains($0) }
+    if coming != startingAll { startingAll = coming }
+    if question != nil, popup == nil { dismissQuestion() }
     queueSnapshots()
     checkLinks(now: now)
     if changed || (!result.links.isEmpty && now.timeIntervalSince(lastSave) > 60) { save() }
@@ -1217,19 +900,18 @@ final class Model {
 
   // MARK: Snapshots
 
-  /// Takes a snapshot a minute after a server comes up, and again when its card shows and it's an hour old.
+  /// Takes a snapshot a minute after a server comes up, and again when the panel is open and it's an hour old.
   /// Each one loads the page, which a dev server may compile, so they wait while anything starts or stops
   /// and for 5 minutes after macOS says memory is low.
   private func queueSnapshots() {
     guard showPreviews, busy.isEmpty, chains.isEmpty, startQueue.isEmpty,
           Date().timeIntervalSince(memoryPressureAt) > 300 else { return }
     let now = Date()
-    let previewed = preview.flatMap(UUID.init(uuidString:))
     for (id, up) in cameUp {
       guard let e = history[id], !snapshotter.isBusy(id), Naming.isCleanCommand(e.command) else { continue }
       let taken = e.snapshotAt ?? .distantPast
       let fresh = taken < up && now.timeIntervalSince(up) >= 60
-      let stale = previewed == id && now.timeIntervalSince(taken) > 3600
+      let stale = isOpen && isKey && now.timeIntervalSince(taken) > 3600
       guard fresh || stale else { continue }
       snapshotter.take(id, port: e.port, done: saveSnapshot(id))
     }
@@ -1265,37 +947,6 @@ final class Model {
     }
   }
 
-  // MARK: Preview
-
-  /// Hover: the card opens after half a second on a row, and follows at once while it's open.
-  /// From the keyboard it opens with Space and follows the arrow keys. In search results, where Space is typed,
-  /// it opens after a short pause on a row.
-  private func updatePreview() {
-    previewTimer?.invalidate()
-    previewTimer = nil
-    guard showPreviews, let h = highlight, canPreview(h), menuRow == nil, !moreMenuOpen else {
-      if preview != nil { preview = nil }
-      return
-    }
-    if preview != nil { preview = h; return }
-    guard !keyboardDriven || isSearching else { return }
-    let t = Timer(timeInterval: isSearching ? 0.3 : 0.5, repeats: false) { [weak self] _ in
-      MainActor.assumeIsolated {
-        guard let self, self.highlight == h, self.menuRow == nil, !self.moreMenuOpen else { return }
-        self.preview = h
-      }
-    }
-    RunLoop.main.add(t, forMode: .common)
-    previewTimer = t
-  }
-
-  func togglePreview() {
-    if preview != nil { preview = nil }
-    else if showPreviews, let h = highlight, canPreview(h) { preview = h }
-  }
-
-  private func canPreview(_ id: String) -> Bool { rows.row(id)?.entryID != nil || link(id) != nil }
-
   /// Saves within 5 seconds, once however many changes come in.
   func save() {
     guard saveTimer == nil else { return }
@@ -1317,7 +968,37 @@ final class Model {
 
   func restart(_ row: Row) {
     guard let id = row.entryID, row.canRestart else { return }
-    if row.group == .running { stop(id, thenStart: true) } else { startWithNeeds(id) }
+    if row.group == .running { stop(id, thenStart: true) } else { openPage(id) }
+  }
+
+  /// Opens a page: starts it if it's stopped, waits until it has loaded, then shows it in the browser.
+  func openPage(_ id: UUID) {
+    guard opening.insert(id).inserted else { return }
+    if linkedIDs.contains(id) { showWhenLoaded(id) } else { startWithNeeds(id) }
+  }
+
+  /// A dev server listens before its first page is ready, so this waits for an answer, at most 45 seconds.
+  private func showWhenLoaded(_ id: UUID) {
+    guard let e = history[id] else { opening.remove(id); return }
+    let url = pageURL(e)
+    Task { [weak self] in
+      let until = Date() + 45
+      while Date() < until {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: max(1, until.timeIntervalSinceNow))
+        request.setValue("text/html", forHTTPHeaderField: "Accept")
+        if (try? await URLSession.shared.data(for: request)) != nil { break }
+        try? await Task.sleep(for: .milliseconds(250))
+      }
+      guard let self, self.opening.remove(id) != nil else { return }
+      // It stopped or crashed in the meantime.
+      guard self.linkedIDs.contains(id) else { return }
+      self.onLoaded?(url)
+    }
+  }
+
+  /// Where a page is right now. An API opens on its docs.
+  func pageURL(_ e: HistoryEntry) -> URL {
+    URL(string: "http://localhost:\(e.port)\(e.snapshotPath ?? "")") ?? URL(string: "http://localhost:\(e.port)")!
   }
 
   /// Starts what the server needs first, one at a time, then the server.
@@ -1357,6 +1038,7 @@ final class Model {
   }
 
   func stop(_ id: UUID, thenStart: Bool = false) {
+    if !thenStart { opening.remove(id) }
     guard busy[id] == nil, linkedIDs.contains(id), let root = history[id]?.root else { return }
     let procs = Scanner.tree(of: root)
     guard !procs.isEmpty else { scanNow(); return }
@@ -1365,8 +1047,28 @@ final class Model {
     scanNow()
   }
 
-  func stopAll() {
-    for id in stoppable { stop(id) }
+  /// Stops these pages, and calls off the ones still on their way.
+  func stop(_ ids: [UUID]) {
+    let all = Set(ids)
+    startQueue.removeAll(where: all.contains)
+    chains.removeAll { $0.ids.last.map(all.contains) ?? true }
+    startingAll.subtract(all)
+    for id in ids {
+      opening.remove(id)
+      guard case let .starting(pid, _)? = busy[id] else { stop(id); continue }
+      let procs = Proc.info(pid).map { Scanner.tree(of: ProcRef(pid: pid, startMicros: $0.startMicros)) } ?? []
+      Launcher.signal(procs, SIGTERM)
+      calledOff.insert(id)
+      busy[id] = .stopping(procs: procs, since: Date(), thenStart: false)
+    }
+    scanNow()
+  }
+
+  /// Starts every page of a project, two at a time, without opening them in the browser.
+  func startAll(_ project: String) {
+    let ids = startable(in: project)
+    startingAll.formUnion(ids)
+    for id in ids { startWithNeeds(id) }
   }
 
   func forceStop(_ id: UUID) {
@@ -1383,6 +1085,7 @@ final class Model {
     guard busy[id] == nil, var e = history[id] else { return }
     if !Naming.isCleanCommand(e.command), !approvedScripts.contains(id) {
       startQueue.removeAll { $0 == id }
+      opening.remove(id)
       askAboutScript?(id)
       return
     }
@@ -1403,22 +1106,32 @@ final class Model {
       fail(id, "Script not found: \(Naming.baseName(script))")
       return
     }
-    if let p = e.ports.first(where: Launcher.portInUse) { fail(id, "Port \(p) in use"); return }
+    // Its port is taken, so it runs on another one this time. The saved command keeps its own.
+    var command = e.command
+    var port: UInt16?
+    let own = Ports.named(in: command) ?? e.port
+    // Another one that's starting may have it, and not be listening yet.
+    let given = Set(startingPorts.filter { $0.key != id && busy[$0.key] != nil }.values)
+    if own > 0, Launcher.portInUse(own) || given.contains(own) {
+      let claimed = Set(history.entries.filter { $0.id != id }.flatMap(\.ports)).union(given)
+      guard let free = Ports.free(after: own, avoiding: claimed) else { fail(id, "No free port"); return }
+      command = Ports.move(command, from: own, to: free, script: Ports.scripts(for: command, dir: dir))
+      port = free
+    }
 
     let log = Launcher.logURL(name: e.name)
     do {
-      let started = try Launcher.spawn(command: e.command, dir: dir, path: e.path, log: log, job: id.uuidString)
+      let pid = try Launcher.spawn(command: command, dir: dir, path: e.path, log: log, port: port)
       e.logPath = log.path
       e.failure = nil
       // Newest of the stopped entries until it links, so pruning can't drop it.
       e.stoppedAt = Date()
       history[id] = e
-      if let ended = started.ended { fail(id, ended); return }
-      let pid = started.pid
       spawned[pid] = id
       startedHere[id] = Date()
+      startingPorts[id] = port ?? own
       busy[id] = .starting(pid: pid, since: Date())
-      watcher.watch(started) { [weak self] reason in self?.childExited(pid, reason) }
+      watcher.watch(pid) { [weak self] reason in self?.childExited(pid, reason) }
       save()
       scanNow()
     } catch {
@@ -1439,7 +1152,7 @@ final class Model {
   /// Runs a saved script once, after the person said so.
   func runScriptOnce(_ id: UUID) {
     approvedScripts.insert(id)
-    startWithNeeds(id)
+    openPage(id)
   }
 
   /// Starts the next waiting servers while there's room.
@@ -1450,9 +1163,9 @@ final class Model {
     }
   }
 
-  private func childExited(_ pid: pid_t, _ reason: String?) {
+  private func childExited(_ pid: pid_t, _ reason: String) {
     guard let id = spawned.removeValue(forKey: pid) else { return }
-    if case .starting? = busy[id] { fail(id, reason ?? "Ended") }
+    if case .starting? = busy[id] { fail(id, reason) }
     drainStarts()
     scanNow()
   }
@@ -1460,6 +1173,7 @@ final class Model {
   /// Moves the entry to the top of Stopped with the reason in red.
   private func fail(_ id: UUID, _ reason: String) {
     busy[id] = nil
+    opening.remove(id)
     guard var e = history[id] else { return }
     e.failure = reason
     e.stoppedAt = Date()
@@ -1467,7 +1181,7 @@ final class Model {
     save()
   }
 
-  private var linkedIDs: Set<UUID> { Set(links.values) }
+  var linkedIDs: Set<UUID> { Set(links.values) }
 
   private func isFolder(_ path: String) -> Bool {
     var dir: ObjCBool = false
@@ -1481,21 +1195,21 @@ final class Model {
     var hot: String?
   }
 
-  private static let headerButtons: Set<String> = ["menu", "search", "searchClose"]
-  private static let headerIDs = headerButtons.union(["row:tab:local", "row:tab:hosted"])
-
+  /// Pages and projects scroll, so outside their own area they don't count.
   func target(at p: CGPoint) -> Target {
     var t = Target()
-    // Scrolled rows pass under the header, so outside the scroll area only the header counts.
-    if let clip = frames["clip"], !clip.contains(p) {
-      for (id, r) in frames where r.contains(p) && Self.headerIDs.contains(id) {
-        if id.hasPrefix("row:") { t.row = String(id.dropFirst(4)) } else { t.hot = id }
-      }
+    // Under a question, nothing else counts.
+    if question != nil {
+      for b in [PanelButton.cancel, .confirm] where frames["btn:" + b.rawValue]?.contains(p) == true { t.hot = "btn:" + b.rawValue }
       return t
     }
+    let inGrid = frames["clip:grid"]?.contains(p) ?? false, inSide = frames["clip:side"]?.contains(p) ?? false
     for (id, r) in frames where r.contains(p) {
-      if Self.headerButtons.contains(id) || id.hasPrefix("btn:") { t.hot = id }
-      else if id.hasPrefix("row:") { t.row = String(id.dropFirst(4)) }
+      if id.hasPrefix("log:") || id.hasPrefix("act:") { if inGrid { t.hot = id } }
+      else if id.hasPrefix("row:side:") { if inSide { t.row = String(id.dropFirst(4)) } }
+      else if id.hasPrefix("row:tab:") { t.row = String(id.dropFirst(4)) }
+      else if id.hasPrefix("row:") { if inGrid { t.row = String(id.dropFirst(4)) } }
+      else if id.hasPrefix("btn:") || ["menu", "search", "searchClose"].contains(id) { t.hot = id }
     }
     return t
   }
@@ -1504,7 +1218,7 @@ final class Model {
   func pointerMoved(to p: CGPoint?) {
     pointer = p
     staleUnderPointer = false
-    keyboardDriven = false
+    if keyboardDriven { keyboardDriven = false }
     hover()
   }
 
@@ -1530,30 +1244,23 @@ final class Model {
     }
   }
 
-  func moveHighlight(_ delta: Int) {
-    let order = tab == .local || isSearching ? rows.order : hosted.flatMap(\.rows).map(\.id)
-    guard !order.isEmpty else { return }
-    keyboardDriven = true
-    hot = nil
-    if let h = highlight, let i = order.firstIndex(of: h) {
-      highlight = order[max(0, min(order.count - 1, i + delta))]
-    } else {
-      highlight = delta > 0 ? order.first : order.last
-    }
-  }
-
   /// Back to a closed panel's state.
   func resetPointer() {
     highlight = nil
     hot = nil
+    down = nil
+    question = nil
+    copied = nil
+    place = nil
+    hostedPlace = nil
     menuRow = nil
     moreMenuOpen = false
+    stopAsking()
+    searchPlace = nil
     pointer = nil
     staleUnderPointer = false
     keyboardDriven = false
-    expanded = false
     searching = false
     query = ""
-    preview = nil
   }
 }

@@ -159,3 +159,24 @@ import Testing
     #expect(!Naming.isTask(command: "python3 /tmp/crawl.py", ports: [3611], age: 3000))
   }
 }
+
+@Suite struct AgentTests {
+  @Test func claudeCodeIsAnAgentEvenInsideABundle() {
+    let cli = "/Users/me/Library/Application Support/Claude/claude-code/2.1.331/5cdc5c10ac5c/claude.app/Contents/MacOS/claude"
+    #expect(Naming.isHost(names: [cli]))
+    #expect(Naming.isAppExecutable(cli))  // Why the agent check has to come first.
+    #expect(!Naming.isHost(names: ["/Applications/Claude.app/Contents/MacOS/Claude"]))
+  }
+
+  @Test func theClaudeAppsLauncherIsKnown() {
+    #expect(Naming.isAgentLauncher("/Applications/Claude.app/Contents/Helpers/disclaimer"))
+    #expect(!Naming.isAgentLauncher("/usr/local/bin/disclaimer"))
+    #expect(!Naming.isAgentLauncher("/Applications/Claude.app/Contents/MacOS/Claude"))
+  }
+
+  @Test func anyCopyOfLocoLocoIsUs() {
+    #expect(Naming.isLocoLoco("/Users/me/Applications/Loco Loco.app/Contents/MacOS/LocoLoco"))
+    #expect(Naming.isLocoLoco("/Users/me/Documents/Localhost/app/macos/build/Loco Loco.app/Contents/MacOS/LocoLoco"))
+    #expect(!Naming.isLocoLoco("/opt/homebrew/bin/node"))
+  }
+}

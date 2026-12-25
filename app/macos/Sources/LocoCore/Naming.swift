@@ -6,7 +6,8 @@ public enum Naming {
   static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish", "tcsh", "csh"]
   /// Long-lived hosts that start servers: agent CLIs, multiplexers, remote logins.
   static let hosts: Set<String> = [
-    "copilot", "claude", "codex", "cursor-agent", "gemini", "aider", "opencode", "goose", "amp",
+    "copilot", "copilot-runtime", "claude", "codex", "cursor-agent", "gemini", "antigravity", "antigravity-cli", "agy",
+    "aider", "opencode", "goose", "amp",
     "tmux", "screen", "zellij", "login", "sshd", "mosh-server",
   ]
   /// Build-output and docs folders. A server running in one is named after the folder above.
@@ -55,7 +56,44 @@ public enum Naming {
   }
 
   public static func isHost(names: [String]) -> Bool {
-    names.contains { hosts.contains(baseName($0)) }
+    // Antigravity's agent is `language_server_macos_arm`, and Codex ships as `codex-aarch64-apple-darwin`.
+    names.map(baseName).contains { hosts.contains($0) || $0.hasPrefix("language_server_macos") || $0.hasPrefix("codex-") }
+  }
+
+  /// Apps whose agent or terminal starts your servers. Some hand the command straight to `node` or `python`, with no
+  /// shell in between, so a server right under one of them still counts as yours.
+  static let agentApps: Set<String> = [
+    "Antigravity", "Claude", "Codex", "ChatGPT", "GitHub Copilot", "Cursor", "Windsurf", "Zed",
+    "Visual Studio Code", "Visual Studio Code - Insiders", "Terminal", "iTerm", "Warp", "Ghostty",
+  ]
+
+  public static func isAgentApp(_ executable: String) -> Bool {
+    guard let r = executable.range(of: ".app/") else { return false }
+    return agentApps.contains(baseName(String(executable[..<r.lowerBound])))
+  }
+
+  /// What these apps start for themselves: extensions, language servers and MCP servers.
+  static func isAppHelper(_ argv: [String]) -> Bool {
+    argv.contains { a in
+      let l = a.lowercased()
+      return ["/extensions/", "/plugins/", "/lsp", "language-server", "language_server", "langserver", "mcp-server", "server-mcp", "@modelcontextprotocol", "tsserver"]
+        .contains(where: l.contains) || l == "mcp" || l.hasSuffix("-mcp") || l == "--stdio"
+    }
+  }
+
+  /// Agents' own workspaces under ~/Library, where their pages live. Everything else in there belongs to apps.
+  public static func isAgentWorkspace(_ dir: String, home: String) -> Bool {
+    ["Claude", "Codex", "Antigravity", "GitHub Copilot", "Cursor"].contains { dir.hasPrefix(home + "/Library/Application Support/\($0)/") }
+  }
+
+  /// The Claude app's helper that runs a command for it: `…/Claude.app/Contents/Helpers/disclaimer -- npm run dev`.
+  public static func isAgentLauncher(_ executable: String) -> Bool {
+    baseName(executable) == "disclaimer" && executable.contains("/Claude.app/Contents/")
+  }
+
+  /// Loco Loco itself, from any copy: a test build or the installed app.
+  public static func isLocoLoco(_ executable: String) -> Bool {
+    executable.hasSuffix("/Contents/MacOS/LocoLoco")
   }
 
   /// An app's executable. Homebrew's Python also lives in an app bundle, inside a framework, so that doesn't count.
@@ -484,6 +522,11 @@ public enum Naming {
 
   /// "Acme" for "~/Documents/Acme ".
   public static func projectName(_ root: String) -> String {
+    if FileManager.default.fileExists(atPath: root + "/pasteup.mjs") { return "Clover" }
+    return folderName(root)
+  }
+
+  static func folderName(_ root: String) -> String {
     (root as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 

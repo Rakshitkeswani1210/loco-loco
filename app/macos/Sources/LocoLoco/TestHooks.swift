@@ -152,7 +152,6 @@ final class TestHooks: NSObject {
       }
     case "move" where a.count == 3: move(to: CGPoint(x: Double(a[1]) ?? 0, y: Double(a[2]) ?? 0))
     case "row" where a.count >= 2: if let r = rowFrame(port: a[1], group: a.count > 2 ? a[2] : nil) { move(to: CGPoint(x: r.midX, y: r.midY)) }
-    case "more": if let r = model.frames["row:more"] { move(to: CGPoint(x: r.midX, y: r.midY)) }
     // The first frame whose id contains the text, rows before buttons: `frame line:`, `frame proj:`, `frame btn:line`.
     case "frame" where a.count >= 2:
       let text = a.dropFirst().joined(separator: " ")
@@ -162,7 +161,7 @@ final class TestHooks: NSObject {
     case "boardShot" where a.count == 2: boardShot(a[1])
     // Renders a window as AppKit draws it, which needs no screen recording permission.
     case "viewShot" where a.count == 3:
-      guard let view = (a[1] == "preview" ? controller.previewWindow : panel).contentView,
+      guard let view = panel.contentView,
             let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { break }
       view.cacheDisplay(in: view.bounds, to: rep)
       try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: a[2]))
@@ -178,12 +177,29 @@ final class TestHooks: NSObject {
     case "alert" where a.count == 2: alertAnswer = a[1] == "first" ? .alertFirstButtonReturn : .alertSecondButtonReturn
     case "type" where a.count >= 1: alertText = a.dropFirst().joined(separator: " ")
     case "hold" where a.count == 2: controller.holdOpen = a[1] == "on" ? 1 : 0
-    case "group" where a.count == 2: model.setGroupByProject(a[1] == "on")
+    case "query" where a.count >= 2: model.startSearch(a.dropFirst().joined(separator: " "))
+    case "pickSide": model.pick(a.count > 1 ? a.dropFirst().joined(separator: " ") : nil)
+    case "press" where a.count == 2: if let b = PanelButton(rawValue: a[1]) { model.press(b) }
+    case "found", "unsure":
+      let ids = a.dropFirst().compactMap { n in model.localTiles.map(\.tile).first { "\($0.row?.port ?? 0)" == n }?.id }
+      if let first = ids.first {
+        model.setAsk(a[0] == "unsure" ? .unsure(ids) : .found(first, others: Array(ids.dropFirst()), why: "It's from Nov 29. The newer ones start on Dec 20."))
+      }
+    case "ask" where a.count == 2: model.setAsk(a[1] == "consent" ? .consent : a[1] == "looking" ? .looking : a[1] == "nothing" ? .nothing : a[1] == "unreachable" ? .unreachable : .none)
     case "menuShot" where a.count == 2: menuShot = a[1]
     case "pick" where a.count >= 2: pick = a.dropFirst().joined(separator: " ")
     case "only" where a.count >= 2: model.onlyPorts = a[1] == "all" ? nil : Set(a.dropFirst().compactMap { UInt16($0) })
     case "appearance" where a.count == 2:
       NSApp.appearance = a[1] == "dark" ? NSAppearance(named: .darkAqua) : a[1] == "light" ? NSAppearance(named: .aqua) : nil
+    // The empty part of the top bar, by hand: `drag -300 -120` moves by that much, `sendBack` is a double-click on it.
+    case "drag" where a.count == 3:
+      let at = CGPoint(x: panel.frame.midX, y: panel.frame.maxY - 20)
+      controller.drag(.began, pointer: at)
+      for i in 1...4 { controller.drag(.moved, pointer: CGPoint(x: at.x + (Double(a[1]) ?? 0) * Double(i) / 4, y: at.y + (Double(a[2]) ?? 0) * Double(i) / 4)) }
+      controller.drag(.ended, pointer: at)
+    case "sendBack": controller.drag(.sentBack, pointer: .zero)
+    case "becomeKey": controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    case "resign": controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
     case "note": note(a.dropFirst().joined(separator: " "))
     case "dump": dump(a.count > 1 ? a[1] : "/tmp/loco-test.json")
     case "statusShot" where a.count == 2: statusShot(a[1])
@@ -332,6 +348,7 @@ final class TestHooks: NSObject {
   /// The panel as the window server shows it, shadow included. An app may capture its own windows without
   /// screen recording permission. `below` adds what's under it, as far as macOS allows.
   private func panelShot(_ path: String, below: Bool, bare: Bool = false) {
+    guard panel.isVisible, panel.windowNumber > 0 else { note("panelShot: not open"); return }
     typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
     guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { note("no capture"); return }
     let capture = unsafeBitCast(sym, to: Capture.self)
@@ -354,9 +371,9 @@ final class TestHooks: NSObject {
     let windows = NSApp.windows.filter { w in
       let kind = String(describing: type(of: w))
       return w.isVisible && w.windowNumber > 0 && w.frame.intersects(onScreen) && w.alphaValue > 0
-        && (w === panel || w === controller.previewWindow || kind.contains("Menu") || kind.contains("ToolTip"))
+        && (w === panel || kind.contains("Menu") || kind.contains("ToolTip"))
     }
-      .sorted { ($0 === panel ? 0 : $0 === controller.previewWindow ? 1 : 2) < ($1 === panel ? 0 : $1 === controller.previewWindow ? 1 : 2) }
+      .sorted { ($0 === panel ? 0 : 1) < ($1 === panel ? 0 : 1) }
     guard !windows.isEmpty else { return }
     let union = windows.map(\.frame).reduce(windows[0].frame) { $0.union($1) }.insetBy(dx: -24, dy: -24)
     let scale = panel.backingScaleFactor
@@ -406,15 +423,15 @@ final class TestHooks: NSObject {
   }
 
   private func rowFrame(port: String, group: String?) -> CGRect? {
-    let rows = model.rows
-    let list = group == "stopped" ? rows.stopped : group == "running" ? rows.running : rows.running + rows.stopped
-    guard let row = list.first(where: { "\($0.port)" == port }) else { return nil }
-    return model.frames["row:" + row.id]
+    let t = model.localTiles.map(\.tile).first { t in
+      "\(t.row?.port ?? 0)" == port && (group == nil || (group == "running") == t.isOpen)
+    }
+    return t.flatMap { model.frames["row:" + $0.id] }
   }
 
-  /// Moves onto the hovered row's button: `stop`, `restart`, `log` or `force`.
-  private func button(_ action: String) {
-    guard let r = model.frames.first(where: { $0.key.hasPrefix("btn:") && $0.key.hasSuffix(":" + action) })?.value else { return }
+  /// Moves onto a button by name: `ask`, `notNow`, `otherWords`.
+  private func button(_ name: String) {
+    guard let r = model.frames["btn:" + name] else { return }
     move(to: CGPoint(x: r.midX, y: r.midY))
   }
 
@@ -438,6 +455,9 @@ final class TestHooks: NSObject {
   }
 
   private func key(_ code: UInt16, command: Bool, characters: String) {
+    // A text field goes by the characters, so the special keys need theirs.
+    let special: [UInt16: String] = [36: "\r", 48: "\t", 49: " ", 53: "\u{1B}", 123: "\u{F702}", 124: "\u{F703}", 125: "\u{F701}", 126: "\u{F700}"]
+    let characters = characters.isEmpty ? special[code] ?? "" : characters
     let e = NSEvent.keyEvent(
       with: .keyDown, location: .zero, modifierFlags: command ? .command : [], timestamp: ProcessInfo.processInfo.systemUptime,
       windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
@@ -468,21 +488,27 @@ final class TestHooks: NSObject {
   }
 
   private func dump(_ path: String) {
-    let rows = model.rows
-    func json(_ r: Row) -> [String: Any] {
-      ["id": r.id, "group": r.group == .running ? "running" : "stopped", "port": Int(r.port), "name": r.name,
-       "state": "\(r.state)", "failure": r.failure ?? "", "time": TimeText.short(r.time), "actions": r.actions.map(\.rawValue),
-       "project": r.project?.name ?? "", "tint": r.project?.tint ?? -1]
+    let screen = model.screen
+    func json(_ t: Tile) -> [String: Any] {
+      ["id": t.id, "title": t.title, "project": t.project, "open": t.isOpen, "busy": t.busy, "problem": t.problem?.text ?? "",
+       "log": t.problem?.hasLog ?? false, "port": Int(t.row?.port ?? 0), "copies": t.copies.count, "icon": t.picture.icon.rawValue,
+       "pictures": t.picture.ids.count, "command": t.row?.entryID.flatMap { model.history[$0]?.command } ?? "", "folder": t.row?.folder ?? ""]
+    }
+    let kind = switch screen.body {
+    case .grid: "grid"
+    case .choose: "choose"
+    case .found(_, _, let why): "found: " + why
+    case .empty(_, let title, _, let b): "empty: \(title) \(b.map(\.rawValue))"
     }
     let f = panel.frame
     let mouse = NSEvent.mouseLocation
-    let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+    let display = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
     let modal = NSApp.modalWindow
     let state: [String: Any] = [
       "visible": panel.isVisible, "key": panel.isKeyWindow, "frame": [f.minX, f.minY, f.width, f.height],
       "statusTitle": controller.statusItem.button?.title ?? "",
       "statusHighlighted": controller.statusItem.button?.isHighlighted ?? false,
-      "screen": screen.map { [$0.visibleFrame.minX, $0.visibleFrame.minY, $0.visibleFrame.width, $0.visibleFrame.height] } ?? [],
+      "screen": display.map { [$0.visibleFrame.minX, $0.visibleFrame.minY, $0.visibleFrame.width, $0.visibleFrame.height] } ?? [],
       "shortcut": UserDefaults.standard.string(forKey: "shortcut") ?? "(default)",
       "shortcutTitle": model.shortcut?.title ?? "", "hotKeyRegistered": controller.hotKey.isRegistered,
       "takenBySystem": model.shortcut?.isTakenBySystem ?? false,
@@ -496,22 +522,19 @@ final class TestHooks: NSObject {
       "panelAppearance": panel.effectiveAppearance.name.rawValue,
       "statusAppearance": controller.statusItem.button?.effectiveAppearance.name.rawValue ?? "",
       "panelViews": viewClasses(panel.contentView),
-      "running": rows.running.map(json), "stopped": rows.stopped.map(json), "stoppedTotal": rows.stoppedTotal,
-      "groups": (rows.groups ?? []).map { ["name": $0.tag.name, "tint": $0.tag.tint ?? -1, "ports": $0.rows.map { Int($0.port) }] },
+      "opened": controller.opened, "body": kind, "tiles": screen.tiles.map(json), "sides": screen.sides.map { ($0.open ? "● " : "") + $0.title }, "picked": screen.picked ?? "",
+      "heading": screen.heading ?? "", "actions": screen.actions.map(\.rawValue), "progress": screen.progress ?? "",
+      "question": model.popup.map { [$0.title, $0.text, $0.action] } ?? [], "copied": model.copied ?? "",
+      "moved": controller.isMoved, "level": controller.panel.wanted.rawValue, "isKeyModel": model.isKey,
+      "work": Dictionary(screen.tiles.compactMap { t in t.work.map { (t.title, "\($0)") } }) { a, _ in a },
+      "footer": screen.footer?.rawValue ?? "", "openCount": model.openCount, "ask": "\(model.ask)",
       "highlight": model.highlight ?? "", "hot": model.hot ?? "", "stale": model.staleUnderPointer,
-      "expanded": model.expanded, "scrolls": model.scrolls,
       "searching": model.searching, "query": model.query, "fieldFocused": panel.firstResponder is NSTextView,
       "panelHeight": panel.frame.height,
-      "tab": model.tab.rawValue, "copied": model.copied ?? "",
-      "hosted": model.hosted.map { g in ["project": g.tag?.name ?? "", "links": g.rows.map { $0.link.title }] as [String: Any] },
-      "clipboard": NSPasteboard.general.string(forType: .string) ?? "",
-      "order": rows.order, "preview": model.preview ?? "", "tip": model.hot.map { model.buttonTip($0) } ?? "", "previewVisible": controller.previewWindow.isVisible,
-      "previewFrame": [controller.previewWindow.frame.minX, controller.previewWindow.frame.minY, controller.previewWindow.frame.width, controller.previewWindow.frame.height],
+      "tab": model.tab.rawValue, 
+      "hosted": model.hosted.map(\.title),
+      "clipboard": Model.clipboard.string(forType: .string) ?? "",
       "chains": model.chains.map { $0.ids.compactMap { model.history[$0]?.port }.map(Int.init) },
-      "lines": rows.stoppedItems.compactMap { item -> [String: Any]? in
-        guard case .line(let l) = item else { return nil }
-        return ["name": l.tag.name, "count": l.count, "open": l.open, "ports": l.rows.map { Int($0.port) }, "hidden": l.hidden]
-      },
       "needs": Dictionary(uniqueKeysWithValues: model.history.entries.map { ("\($0.port) \($0.name) \($0.id.uuidString.prefix(4))", $0.neededPorts.map(Int.init)) }),
       "titles": Dictionary(uniqueKeysWithValues: model.history.entries.compactMap { e in e.title.map { ("\(e.port) \(e.id.uuidString.prefix(4))", $0) } }),
       "frames": model.frames.mapValues { [$0.minX, $0.minY, $0.width, $0.height] },

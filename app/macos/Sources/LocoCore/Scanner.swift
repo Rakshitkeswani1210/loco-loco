@@ -29,6 +29,27 @@ public struct Server: Sendable, Identifiable, Hashable {
   /// Ports in local URLs in its environment, like `API_URL=http://127.0.0.1:8002 next dev`, where the shell
   /// handed its place to the server. Only the ports are kept, never the values.
   public var envNeeds: [UInt16] = []
+  /// Clover runs every project's boards from its own folder. Then `projectDir` is the project the boards belong to.
+  public var isClover = false
+}
+
+/// Clover, the design canvas: one app that shows the boards of whichever project it was started for.
+struct Clover {
+  /// The project the boards belong to.
+  let project: String
+  let values: [(String, String)]
+
+  /// Only these. Nothing else from its environment is kept.
+  static let keys = ["PASTEUP_PORT", "PASTEUP_DESIGNS", "PASTEUP_PROJECT", "PASTEUP_FIRST", "PASTEUP_IDLE"]
+
+  static func read(env: [String: String]) -> Clover? {
+    guard let designs = env["PASTEUP_DESIGNS"], designs.hasSuffix("/clover"), env["PASTEUP_PORT"] != nil else { return nil }
+    return Clover(project: (designs as NSString).deletingLastPathComponent, values: keys.compactMap { k in env[k].map { (k, $0) } })
+  }
+
+  func command(running program: String) -> String {
+    (values.map { "\($0.0)=\(Naming.shellQuote($0.1))" } + [program]).joined(separator: " ")
+  }
 }
 
 public enum Scanner {
@@ -59,14 +80,17 @@ public enum Scanner {
       return e
     }
 
-    enum Stop { case launchd, us, foreign, app, host, shell, supervisor }
+    enum Stop { case launchd, us, foreign, app, agentApp, host, launcher, shell, supervisor }
     func boundary(_ pid: pid_t) -> Stop? {
       if pid <= 1 { return .launchd }
-      if pid == myPID { return .us }
+      if pid == myPID || Naming.isLocoLoco(exe(pid)) { return .us }
       guard let info = table[pid] else { return .foreign }
-      if Naming.isAppExecutable(exe(pid)) { return .app }
       let argv = args(pid).argv
+      // Before apps: Claude Code's CLI runs from inside a bundle (…/claude.app/Contents/MacOS/claude).
       if Naming.isHost(names: [exe(pid), argv.first ?? "", info.name]) { return .host }
+      // How the Claude app starts commands, its CLI and launch.json servers among them: `disclaimer -- <command>`.
+      if Naming.isAgentLauncher(exe(pid)) { return .launcher }
+      if Naming.isAppExecutable(exe(pid)) { return Naming.isAgentApp(exe(pid)) ? .agentApp : .app }
       if Naming.isInteractiveShell(argv) { return .shell }
       if Naming.isSupervisor(argv) { return .supervisor }
       return nil
@@ -102,13 +126,21 @@ public enum Scanner {
       guard let rootInfo = table[root] else { continue }
       let listenerCwd = Proc.cwd(g.listener) ?? "/"
       let listenerExe = exe(g.listener)
-      // Dev servers run from your files or a temp folder. Apps and macOS run from / or ~/Library.
-      let devPlace = (listenerCwd.hasPrefix(homePrefix) && !listenerCwd.hasPrefix(homePrefix + "Library/"))
+      // Dev servers run from your files or a temp folder. Apps and macOS run from / or ~/Library. An agent's runs
+      // count anywhere in the home folder: Claude keeps its scratch workspaces in ~/Library/Application Support.
+      let byAgent = g.stop == .host || g.stop == .launcher || Naming.isAgentWorkspace(listenerCwd, home: home)
+      let devPlace = (listenerCwd.hasPrefix(homePrefix) && (byAgent || !listenerCwd.hasPrefix(homePrefix + "Library/")))
         || listenerCwd.hasPrefix("/private/tmp/") || listenerCwd.hasPrefix("/private/var/folders/")
       // An app's terminal or task runner starts servers through a shell. Anything else an app starts is its own.
       let rootArgv = args(root).argv
-      let appOwned = g.stop == .app && Naming.shellScript(rootArgv) == nil && !Naming.isShell(rootArgv)
-      let isDev = devPlace && !appOwned && !Naming.isAppExecutable(listenerExe)
+      let throughShell = Naming.shellScript(rootArgv) != nil || Naming.isShell(rootArgv)
+      // An agent app often starts a server itself, with no shell, so there only its own helpers are left out.
+      let appOwned = !throughShell && (g.stop == .app
+        || g.stop == .agentApp && (Naming.isAppHelper(rootArgv) || Naming.isAppHelper(args(g.listener).argv)
+          || Naming.randomPorts.contains(g.ports.min() ?? 0)))
+      // An agent CLI's own ports (Claude Code listens for its IDE link) aren't servers.
+      let isAgent = Naming.isHost(names: [listenerExe, args(g.listener).argv.first ?? "", table[g.listener]?.name ?? ""])
+      let isDev = devPlace && !appOwned && !isAgent && !Naming.isAppExecutable(listenerExe)
 
       // Name and folder
       var name: String
@@ -136,7 +168,14 @@ public enum Scanner {
       // The command that brings it back: the launching shell's one-line script, else the top process's own argv.
       var command = "", commandDir = Proc.cwd(root) ?? listenerCwd
       let rootArgs = args(root)
-      if let script = Naming.shellScript(rootArgs.argv), Naming.isCleanCommand(script) {
+      let launcher = g.stop == .launcher ? table[root].map(\.ppid) : nil
+      if let launcher, let dash = args(launcher).argv.firstIndex(of: "--"), dash + 1 < args(launcher).argv.count,
+         !Naming.isShell(Array(args(launcher).argv[(dash + 1)...])) {
+        // The launcher's own copy of the command: `npm --prefix web run dev` from the folder it ran in. npm rewrites
+        // its title to plain `npm run dev`, which would lose the --prefix.
+        command = Naming.commandLine(Array(args(launcher).argv[(dash + 1)...]))
+        commandDir = Proc.cwd(launcher) ?? commandDir
+      } else if let script = Naming.shellScript(rootArgs.argv), Naming.isCleanCommand(script) {
         command = script.trimmingCharacters(in: .whitespacesAndNewlines)
         // The shell has already run the script's `cd`, so the folder it started from sits above where it is now.
         commandDir = Naming.startDir(command: command, cwd: commandDir)
@@ -154,6 +193,15 @@ public enum Scanner {
         commandDir = Proc.cwd(top) ?? commandDir
       }
       let path = rootArgs.env["PATH"] ?? args(g.listener).env["PATH"]
+
+      // Clover learns which boards to show from its environment, so a restart has to say it again.
+      let clover = isDev ? Clover.read(env: args(g.listener).env) : nil
+      if let clover {
+        projectDir = clover.project
+        name = Naming.baseName(clover.project)
+        command = clover.command(running: Naming.commandLine(args(g.listener).argv))
+        commandDir = listenerCwd
+      }
 
       // The root and all its descendants.
       // Nearest first, so the start of the list holds the root and its children.
@@ -179,7 +227,8 @@ public enum Scanner {
         name: name, projectDir: projectDir,
         command: command, commandDir: commandDir, path: path,
         isDevServer: isDev && !isTask, processes: procs, executable: listenerExe.isEmpty ? nil : listenerExe,
-        envNeeds: isDev ? Needs.ports(env: rootArgs.env.merging(args(g.listener).env) { a, _ in a }, own: g.ports) : []))
+        envNeeds: isDev && clover == nil ? Needs.ports(env: rootArgs.env.merging(args(g.listener).env) { a, _ in a }, own: g.ports) : [],
+        isClover: clover != nil))
     }
     return servers.sorted { ($0.port, $0.root.pid) < ($1.port, $1.root.pid) }
   }

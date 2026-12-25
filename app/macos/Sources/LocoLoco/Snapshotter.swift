@@ -2,7 +2,7 @@ import AppKit
 import UniformTypeIdentifiers
 import WebKit
 
-/// Takes a picture of the page a server opens, in an offscreen web view, for the preview card.
+/// Takes a picture of the page a server opens, in an offscreen web view, for the panel.
 /// One at a time. A page can only read: a script refuses anything but GET and HEAD, so a snapshot never writes data.
 @MainActor
 final class Snapshotter: NSObject {
@@ -13,7 +13,10 @@ final class Snapshotter: NSObject {
   }
 
   static var folder: URL {
-    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Loco Loco/Snapshots")
+    #if TEST_HOOKS
+    if let f = ProcessInfo.processInfo.environment["LOCO_SNAPSHOTS"] { return URL(fileURLWithPath: f, isDirectory: true) }
+    #endif
+    return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Loco Loco/Snapshots")
   }
 
   static func file(for id: UUID) -> URL { folder.appendingPathComponent(id.uuidString + ".png") }

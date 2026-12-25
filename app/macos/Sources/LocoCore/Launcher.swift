@@ -64,23 +64,17 @@ public enum Launcher {
 
   public enum SpawnError: Error { case failed(Int32) }
 
-  /// A server Loco Loco started: its first process, and the launchd job that runs it, when it has one.
-  public struct Started: Sendable {
-    public let pid: pid_t
-    public let job: String?
-    /// Set when it ended before it could be watched: "Exited with code 1".
-    public var ended: String? = nil
-  }
-
-  /// The launchd label prefix of servers Loco Loco starts.
-  public static let jobPrefix = "com.rakshit.locoloco.server."
   /// Logs are trimmed to this many bytes, from the end, each time their server starts.
   public static let logLimit = 2 << 20
 
-  /// Runs `command` with zsh from `dir`, with output appended to `log`.
-  /// It runs as its own launchd job, named `job`, so macOS counts it apart from Loco Loco and it outlives Loco Loco.
-  /// When launchd refuses, it starts as a child in a new session instead. Watch it with `ExitWatcher`.
-  public static func spawn(command: String, dir: String, path: String?, log: URL, job: String) throws -> Started {
+  /// Runs `command` with zsh in a new session, from `dir`, with output appended to `log`.
+  /// The server outlives Loco Loco. Watch the pid with `ExitWatcher` to reap it.
+  ///
+  /// It has to be Loco Loco's child: macOS then checks Loco Loco's own permission for folders like Documents. As a
+  /// launchd job, each program it runs (`uv`, `sh`, `python`) is asked about by name and refused until allowed,
+  /// so servers in Documents fail with "Operation not permitted".
+  /// - Parameter port: set when it has to run on another port than its own. Many servers read PORT.
+  public static func spawn(command: String, dir: String, path: String?, log: URL, port: UInt16? = nil) throws -> pid_t {
     try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
     trim(log, to: logLimit)
     let stamp = Date().formatted(.dateTime.year().month().day().hour().minute().second())
@@ -101,12 +95,9 @@ public enum Launcher {
     for k in ["HOME", "USER", "LOGNAME", "TMPDIR"] { if let v = parent[k] { env[k] = v } }
     // Python holds back stdout written to a file, which would leave the log empty while the server runs.
     env["PYTHONUNBUFFERED"] = "1"
+    if let port { env["PORT"] = String(port) }
 
-    switch launchJob(label: jobPrefix + job, argv: argv, env: env, dir: dir, log: log) {
-    case let .running(pid): return Started(pid: pid, job: jobPrefix + job)
-    case let .ended(reason): return Started(pid: 0, job: nil, ended: reason)
-    case .refused: return Started(pid: try spawnChild(argv: argv, env: env, dir: dir, log: log), job: nil)
-    }
+    return try spawnChild(argv: argv, env: env, dir: dir, log: log)
   }
 
   /// Keeps the last `limit` bytes of a log, from the start of a line.
@@ -122,68 +113,15 @@ public enum Launcher {
 
   // MARK: launchd
 
-  private static var domain: String { "gui/\(getuid())" }
+  /// The label prefix of servers that versions from Nov 19 to 25, 2026 ran as launchd jobs. Some may still be running.
+  static let jobPrefix = "com.rakshit.locoloco.server."
 
-  enum Launch { case running(pid_t), ended(String), refused }
-
-  /// Loads a one-shot job that runs now and isn't restarted.
-  static func launchJob(label: String, argv: [String], env: [String: String], dir: String, log: URL) -> Launch {
-    remove(job: label)
-    let plist: [String: Any] = [
-      "Label": label, "ProgramArguments": argv, "EnvironmentVariables": env, "WorkingDirectory": dir,
-      "StandardInPath": "/dev/null", "StandardOutPath": log.path, "StandardErrorPath": log.path,
-      "RunAtLoad": true, "KeepAlive": false,
-      // Servers that leave a child behind when their shell ends keep running, as they did from a terminal.
-      "AbandonProcessGroup": true,
-      // The priority a terminal gives what it runs. launchd's default for agents is lower.
-      "ProcessType": "Interactive",
-    ]
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Loco Loco jobs")
-    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let file = folder.appendingPathComponent(label + ".plist")
-    guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
-          (try? data.write(to: file, options: .atomic)) != nil else { return .refused }
-    defer { try? FileManager.default.removeItem(at: file) }
-    guard launchctl(["bootstrap", domain, file.path]).status == 0 else { return .refused }
-    // launchd starts it at once. Its pid shows a moment later.
-    for _ in 0..<40 {
-      let info = job(label)
-      if let pid = info.pid { return .running(pid) }
-      if let code = info.exitCode { remove(job: label); return .ended(code) }
-      usleep(25_000)
-    }
-    remove(job: label)
-    return .ended("Didn't start")
+  /// Unloads the job an earlier version ran a server in, if there is one. Called once the server has stopped.
+  public static func removeJob(of id: UUID) {
+    remove(job: jobPrefix + id.uuidString)
   }
 
-  public struct JobInfo: Sendable {
-    public var pid: pid_t?
-    /// "Exited with code 1" or "Stopped by signal 9" once it has ended.
-    public var exitCode: String?
-  }
-
-  /// What launchd knows about a job. Empty when it isn't loaded.
-  public static func job(_ label: String) -> JobInfo {
-    let out = launchctl(["print", "\(domain)/\(label)"])
-    guard out.status == 0 else { return JobInfo() }
-    var info = JobInfo()
-    for line in out.text.split(separator: "\n") {
-      let t = line.trimmingCharacters(in: .whitespaces)
-      if t.hasPrefix("pid = "), let p = pid_t(t.dropFirst(6)) { info.pid = p }
-      if t.hasPrefix("last exit code = "), let c = Int(t.dropFirst(17)) { info.exitCode = "Exited with code \(c)" }
-      if t.hasPrefix("last terminating signal = ") {
-        info.exitCode = "Stopped by " + t.dropFirst(26).split(separator: ":").first.map(String.init)!.lowercased()
-      }
-    }
-    return info
-  }
-
-  /// Unloads a job. A process still running in it gets SIGTERM from launchd.
-  public static func remove(job label: String) {
-    _ = launchctl(["bootout", "\(domain)/\(label)"])
-  }
-
-  /// Jobs Loco Loco started that have ended, left from a session that quit while they ran. Running ones stay.
+  /// Unloads those jobs that have ended. Running ones stay.
   public static func removeEndedJobs() {
     let out = launchctl(["list"])
     for line in out.text.split(separator: "\n") {
@@ -191,6 +129,10 @@ public enum Launcher {
       guard cols.count == 3, cols[0] == "-", cols[2].hasPrefix(jobPrefix) else { continue }
       remove(job: String(cols[2]))
     }
+  }
+
+  private static func remove(job label: String) {
+    _ = launchctl(["bootout", "gui/\(getuid())/\(label)"])
   }
 
   private static func launchctl(_ args: [String]) -> (status: Int32, text: String) {
@@ -257,39 +199,28 @@ public enum Launcher {
   }
 }
 
-/// Reports how a server Loco Loco started ended. A child is reaped; a launchd job is read and unloaded.
+/// Reaps processes Loco Loco started and reports how they ended.
 @MainActor
 public final class ExitWatcher {
   private var sources: [pid_t: DispatchSourceProcess] = [:]
 
   public init() {}
 
-  /// `exited` gets "Exited with code 1" or "Stopped by signal 9", or nil when that's unknown.
-  public func watch(_ started: Launcher.Started, exited: @escaping @MainActor (String?) -> Void) {
-    let pid = started.pid
+  /// `exited` gets "Exited with code 1" or "Stopped by signal 9".
+  public func watch(_ pid: pid_t, exited: @escaping @MainActor (String) -> Void) {
     let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
-    let end: @MainActor () -> Void = { [weak self] in
+    let reap: @MainActor () -> Void = { [weak self] in
       guard let self, let s = self.sources.removeValue(forKey: pid) else { return }
       s.cancel()
-      if let job = started.job {
-        let code = Launcher.job(job).exitCode
-        Launcher.remove(job: job)
-        exited(code)
-      } else {
-        var status: Int32 = 0
-        while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
-        exited(Launcher.describe(waitStatus: status))
-      }
+      var status: Int32 = 0
+      while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+      exited(Launcher.describe(waitStatus: status))
     }
-    source.setEventHandler { MainActor.assumeIsolated { end() } }
+    source.setEventHandler { MainActor.assumeIsolated { reap() } }
     sources[pid] = source
     source.resume()
-    // One that ended before the source was set up never fires it.
-    if started.job != nil {
-      if !Proc.isAlive(pid) { end() }
-    } else {
-      var info = siginfo_t()
-      if waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0, info.si_pid == pid { end() }
-    }
+    // A child that exited before the source was set up never fires it.
+    var info = siginfo_t()
+    if waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0, info.si_pid == pid { reap() }
   }
 }

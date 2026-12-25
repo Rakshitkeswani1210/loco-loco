@@ -146,6 +146,16 @@ public struct History: Sendable {
       if e.failure != nil { e.failure = nil; changed = true }
       if e.ports != s.ports { e.ports = s.ports; changed = true }
       if e.path == nil, s.path != nil { e.path = s.path; changed = true }
+      // Saved under Clover's own folder before Loco Loco knew which project its boards belong to.
+      // Its port may be borrowed this time, so a command that already says whose boards it shows stays.
+      if s.isClover, e.projectDir != s.projectDir || !e.command.contains("PASTEUP_DESIGNS=") {
+        e.projectDir = s.projectDir
+        e.projectRoot = nil
+        e.name = s.name
+        e.command = s.command
+        e.commandDir = s.commandDir
+        changed = true
+      }
       if !s.envNeeds.isEmpty, e.envNeeds != s.envNeeds { e.envNeeds = s.envNeeds; changed = true }
       e.procs = Array(s.processes.prefix(History.procLimit))
       e.lastSeenAt = now

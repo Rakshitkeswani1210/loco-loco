@@ -6,8 +6,12 @@ final class InputView: NSView, NSViewToolTipOwner {
   let model: Model
   /// The SwiftUI view underneath. Accessibility asks for it off the main actor's bookkeeping, always on the main thread.
   nonisolated(unsafe) weak var content: NSView?
-  /// The target under the pointer at mouse down: `btn:…`, `row:…`.
-  private var pressed: String?
+  /// The empty part of the top bar moves the window. Set by the controller.
+  var onDrag: ((Drag) -> Void)?
+  enum Drag { case began, moved, ended, sentBack }
+  private var dragging = false
+  /// The target under the pointer at mouse down: `btn:…`, `log:…`, `act:…`, `row:…`.
+  private var pressed: String? { didSet { model.down = pressed?.hasPrefix("btn:") == true ? pressed : nil } }
 
   init(model: Model) {
     self.model = model
@@ -48,7 +52,9 @@ final class InputView: NSView, NSViewToolTipOwner {
   // MARK: Pointer
 
   override func mouseMoved(with e: NSEvent) { model.pointerMoved(to: local(e)) }
-  override func mouseDragged(with e: NSEvent) { model.pointerMoved(to: local(e)) }
+  override func mouseDragged(with e: NSEvent) {
+    if dragging { onDrag?(.moved) } else { model.pointerMoved(to: local(e)) }
+  }
 
   /// Entering can follow a resize under a still pointer, so it doesn't count as a move.
   override func mouseEntered(with e: NSEvent) {
@@ -67,13 +73,24 @@ final class InputView: NSView, NSViewToolTipOwner {
   override func mouseDown(with e: NSEvent) {
     if e.modifierFlags.contains(.control) { rightMouseDown(with: e); return }
     pressed = nil
+    dragging = false
+    let p = local(e), t = model.target(at: p)
+    // A click away from a question takes it back.
+    if model.question != nil, t.hot == nil {
+      if model.frames["box"]?.contains(p) != true { model.dismissQuestion() }
+      return
+    }
+    if t == Model.Target(), p.y < Metrics.barHeight {
+      if e.clickCount == 2 { onDrag?(.sentBack) } else { dragging = true; onDrag?(.began) }
+      return
+    }
     guard !model.staleUnderPointer else { return }
-    let t = model.target(at: local(e))
     if t.hot == "menu" { model.perform(.more); return }
     pressed = targetID(t)
   }
 
   override func mouseUp(with e: NSEvent) {
+    if dragging { dragging = false; onDrag?(.ended); return }
     guard let pressed else { return }
     self.pressed = nil
     guard !model.staleUnderPointer, targetID(model.target(at: local(e))) == pressed else { return }
@@ -81,25 +98,28 @@ final class InputView: NSView, NSViewToolTipOwner {
   }
 
   override func rightMouseDown(with e: NSEvent) {
-    guard !model.staleUnderPointer, let id = model.target(at: local(e)).row, id != Rows.more, !id.hasPrefix("more:"), !id.hasPrefix("tab:") else { return }
+    guard !model.staleUnderPointer, let id = model.target(at: local(e)).row, !id.hasPrefix("tab:") else { return }
     model.perform(.menu(id, local(e)))
   }
 
-  /// `btn:<row>:<action>` or `row:<row>`. Row ids for projects hold a colon themselves (`line:<folder>`).
+  /// `btn:<button>`, `log:<page>`, `act:<page>`, or `row:` with a page, `side:<project>` or `tab:<tab>`.
   private func activate(_ target: String) {
-    if target == "search" {
-      model.startSearch()
-    } else if target == "searchClose" {
-      model.endSearch()
-    } else if target.hasPrefix("btn:"), let colon = target.lastIndex(of: ":"),
-       let action = RowAction(rawValue: String(target[target.index(after: colon)...])) {
-      model.perform(.action(String(target[target.index(target.startIndex, offsetBy: 4)..<colon]), action))
-    } else if target.hasPrefix("row:") {
-      model.perform(.primary(String(target.dropFirst(4))))
-    }
+    if target == "search" { model.startSearch() }
+    else if target == "searchClose" { model.endSearch() }
+    else if target.hasPrefix("btn:"), let b = PanelButton(rawValue: String(target.dropFirst(4))) { model.perform(.button(b)) }
+    else if target.hasPrefix("log:") { model.perform(.action(String(target.dropFirst(4)), .log)) }
+    else if target.hasPrefix("act:") { act(String(target.dropFirst(4))) }
+    else if target.hasPrefix("row:") { model.perform(.primary(String(target.dropFirst(4)))) }
+  }
+
+  /// The button on a picture.
+  private func act(_ id: String) {
+    guard let t = model.tile(id) else { return }
+    model.perform(.action(id, t.link != nil || model.copied == id ? .copy : t.row?.state == .force ? .force : .stop))
   }
 
   override func scrollWheel(with e: NSEvent) {
+    guard model.question == nil else { return }
     guard let content, let superview = content.superview else { return }
     let p = superview.convert(e.locationInWindow, from: nil)
     (content.hitTest(p) ?? content).scrollWheel(with: e)
@@ -110,15 +130,13 @@ final class InputView: NSView, NSViewToolTipOwner {
   override func keyDown(with e: NSEvent) {
     if typed(e) { return }
     switch e.keyCode {
-    case 53: if model.searching { model.endSearch() } else { model.perform(.close) }
-    case 125: model.moveHighlight(1)
-    case 126: model.moveHighlight(-1)
-    case 36, 76: if let h = model.highlight { model.perform(.primary(h)) }
-    case 49: model.togglePreview()
+    case 53: if model.question != nil { model.dismissQuestion() } else if model.searching { model.endSearch() } else { model.perform(.close) }
+    case 123: model.move(dx: -1, dy: 0)
+    case 124: model.move(dx: 1, dy: 0)
+    case 125: model.move(dx: 0, dy: 1)
+    case 126: model.move(dx: 0, dy: -1)
+    case 36, 76, 49: model.pressReturn()
     case 48: if !model.searching { model.setTab(model.tab == .local ? .hosted : .local) }
-    // Right opens a project's line in Stopped, Left closes it.
-    case 123, 124:
-      if let line = model.rows.line(model.highlight), line.open != (e.keyCode == 124) { model.toggleProject(line.root) }
     default: super.keyDown(with: e)
     }
   }
@@ -168,9 +186,9 @@ final class InputView: NSView, NSViewToolTipOwner {
     let h = model.highlight
     switch (e.keyCode, e.charactersIgnoringModifiers ?? "") {
     case (51, _), (117, _):
-      if let h { model.perform(.action(h, model.rows.row(h)?.group == .stopped ? .remove : .stop)) }
-    case (_, "r"): if let h { model.perform(.action(h, .restart)) }
-    case (_, "c"): if let h, model.link(h) != nil { model.perform(.action(h, .copy)) }
+      if let t = model.tile(h), let row = t.row { model.perform(.action(t.id, row.group == .stopped ? .remove : .stop)) }
+    case (_, "r"): if let t = model.tile(h) { model.perform(.action(t.id, .restart)) }
+    case (_, "c"): if let t = model.tile(h) { model.perform(.action(t.id, .copy)) }
     case (_, ","): model.perform(.settings)
     case (_, "q"): NSApp.terminate(nil)
     case (_, "w"): model.perform(.close)
@@ -183,20 +201,18 @@ final class InputView: NSView, NSViewToolTipOwner {
 
   func updateToolTips() {
     removeAllToolTips()
-    for (id, rect) in model.frames where id.hasPrefix("row:") && id != "row:" + Rows.more {
-      addToolTip(rect, owner: self, userData: nil)
-    }
-    // Added last, so they win over the row they sit in.
-    for (id, rect) in model.frames where id.hasPrefix("btn:") {
+    for (id, rect) in model.frames where id.hasPrefix("row:") && !id.hasPrefix("row:tab:") {
       addToolTip(rect, owner: self, userData: nil)
     }
   }
 
+  /// The whole name when it's cut off on screen, then the folder.
   func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
-    let t = model.target(at: point)
-    if let hot = t.hot, hot.hasPrefix("btn:") { return model.buttonTip(hot) }
-    guard let row = model.rows.row(t.row) else { return "" }
-    return row.name + "\n" + (row.folder as NSString).abbreviatingWithTildeInPath
+    let id = model.target(at: point).row ?? ""
+    if id.hasPrefix("side:") { return id.count > 20 ? String(id.dropFirst(5)) : "" }
+    guard let t = model.tile(id) else { return "" }
+    let detail = t.link?.shortURL ?? t.row.map { ($0.folder as NSString).abbreviatingWithTildeInPath }
+    return [t.title, detail].compactMap { $0 }.joined(separator: "\n")
   }
 
   // MARK: Accessibility
